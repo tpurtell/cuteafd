@@ -4857,7 +4857,19 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         if h.get('frozen_usage'):
             lines.append(f"  {h['frozen_usage']}")
         for w in (h.get('warnings') or []):
-            lines.append(f"  WARNING: {w}")
+            w_str = str(w)
+            lines.append(f"  {w_str}" if w_str.startswith('WARNING:') else f"  WARNING: {w_str}")
+
+        ld_below_default_ttl = (
+            report.get('cleanup_class') == 'logit-dumps'
+            and float(report.get('older_than_hours', host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS))
+            < host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
+        )
+        ttl_totals_suffix = (
+            f" | older_than={report['older_than_hours']:g}h (below the default of 72 h)"
+            if ld_below_default_ttl
+            else ''
+        )
 
         if report['mode'] == 'plan':
             if report.get('cleanup_class') == 'logit-dumps':
@@ -4879,7 +4891,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             kept_bytes_str = f" allocated={_gib(kept_bytes_val)}" if kept_bytes_val > 0 else ''
             lines.append(
                 f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']}{dk_plan_str} "
-                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}"
+                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}{ttl_totals_suffix}"
             )
             if report.get('cleanup_class') == 'logit-dumps':
                 folder_stats: dict[str, dict] = {}
@@ -4942,10 +4954,14 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         if not hlist:
                             continue
                         lines.append(f'    [{run_rel}]')
-                        for hint in hlist[:15]:
+                        warn_hints = [hint for hint in hlist if str(hint).startswith('WARNING:')]
+                        other_hints = [hint for hint in hlist if not str(hint).startswith('WARNING:')]
+                        for hint in warn_hints:
                             lines.append(f'      - {hint}')
-                        if len(hlist) > 15:
-                            lines.append(f'      ... and {len(hlist) - 15} more hints (see JSON plan)')
+                        for hint in other_hints[:15]:
+                            lines.append(f'      - {hint}')
+                        if len(other_hints) > 15:
+                            lines.append(f'      ... and {len(other_hints) - 15} more non-warning hints (see JSON plan)')
             for item in h.get('candidates', ()):
                 if item['kind'] == 'wip_container':
                     lines.append(
@@ -4976,7 +4992,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             lines.append(
                 f"  removed: containers={t['removed_containers']} paths={t['removed_paths']}{dk_rem_str} "
                 f"allocated={_gib(t['reclaimed_bytes_allocated'])} df={_gib(t['reclaimed_bytes_df'])} | "
-                f"kept: {len(h.get('kept', ()))}, errors: {len(h.get('errors', ()))}"
+                f"kept: {len(h.get('kept', ()))}, errors: {len(h.get('errors', ()))}{ttl_totals_suffix}"
             )
             for item in h.get('removed', ()):
                 lines.append(
@@ -5050,6 +5066,16 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         lines.append(f"    ... and {len(notable) - 25} more protected items (pass --verbose for full list)")
 
     gt = report['totals']
+    ld_below_default_ttl_tot = (
+        report.get('cleanup_class') == 'logit-dumps'
+        and float(report.get('older_than_hours', host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS))
+        < host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
+    )
+    ttl_cluster_suffix = (
+        f" | older_than={report['older_than_hours']:g}h (below the default of 72 h)"
+        if ld_below_default_ttl_tot
+        else ''
+    )
     lines.append('')
     lines.append('=== Cluster Totals ===')
     if report['mode'] == 'plan':
@@ -5065,7 +5091,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"reclaimable_containers={gt['reclaimable_containers']} reclaimable_paths={gt['reclaimable_paths']} "
             f"reclaimable_build_caches={gt.get('reclaimable_build_caches', 0)}{dk_tot} "
-            f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}"
+            f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}{ttl_cluster_suffix}"
         )
     else:
         dk_tot_r = (
@@ -5080,7 +5106,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"removed_containers={gt['removed_containers']} removed_paths={gt['removed_paths']} "
             f"removed_build_caches={gt.get('removed_build_caches', 0)}{dk_tot_r} "
-            f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}"
+            f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}{ttl_cluster_suffix}"
         )
     return '\n'.join(lines) + '\n'
 
@@ -5209,6 +5235,7 @@ def run_multihost_gc(
     normalized_approved_runs: list[str] = []
     norm_approved_by: str | None = None
     norm_approval_item: str | None = None
+    norm_approval_item_id: int | None = None
     if cleanup_class == 'logit-dumps':
         if older_than_hours < host_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:
             raise ConfigError(
@@ -5217,7 +5244,7 @@ def run_multihost_gc(
             )
         try:
             normalized_approved_runs = host_agent.normalize_approved_logit_runs(approved_runs)
-            norm_approved_by, norm_approval_item, _ = host_agent.normalize_approval_provenance(
+            norm_approved_by, norm_approval_item, norm_approval_item_id = host_agent.normalize_approval_provenance(
                 approved_by, approval_item,
             )
         except ValueError as error:
@@ -5438,8 +5465,11 @@ def run_multihost_gc(
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
     liveness = load_full_liveness()
     if cleanup_class == 'logit-dumps':
-        # Verify all 8 SQLite evidence tables ONLY for --class logit-dumps (never breaks scraps/other classes).
-        host_agent.validate_logit_dump_db_schema(db_path)
+        # Verify all 8 SQLite evidence tables + approval_item existence ONLY for --class logit-dumps.
+        try:
+            host_agent.validate_logit_dump_db_schema(db_path, approval_item_id=norm_approval_item_id)
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
 
     def _skipped_logit_dumps_remote_host_report(spec: HostSpec) -> dict:
         return {

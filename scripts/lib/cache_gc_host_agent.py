@@ -15563,6 +15563,12 @@ _LD_EXCLUDED_STEM_TOKS = frozenset({
     'scales', 'vocab', 'merges', 'config', 'meta', 'metadata', 'manifest', 'index', 'state',
     'receipt', 'summary', 'schema', 'prompt', 'prompts', 'input', 'inputs', 'calib', 'calibration',
 })
+_LD_NON_ITEM_PREFIXES = frozenset({
+    'sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v', 'rht', 'cuda', 'rocm', 'port', 'pid',
+    'rows', 'row', 'ctx', 'layer', 'layers', 'seed', 'step', 'steps', 'batch', 'b', 'k', 'm', 'n',
+    'd', 'h', 'l', 'w', 't', 'c', 'r', 's', 'p', 'pr', 'mail', 'review', 'job', 'jobs', 'scoring',
+    'capture', 'slot', 'wave',
+})
 _LD_GENERIC_LEAVES = frozenset({
     'full', 'rows', 'dump', 'dumps', 'logits', 'windows', 'output', 'out', 'run', 'runs',
     'data', 'v1', 'v2', 'v3', 'v4', 'hw', 'eval', 'evals', 'scores',
@@ -15570,9 +15576,14 @@ _LD_GENERIC_LEAVES = frozenset({
 _LD_SEG_SPLIT_RE, _LD_TRAIL_DIGITS_RE = re.compile(r'[^a-z0-9]+'), re.compile(r'[0-9]+$')
 _LD_YEAR_RE, _LD_2D_RE = re.compile(r'^(?:19|20)[0-9]{2}$'), re.compile(r'^[0-9]{2}$')
 _LD_ISO_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}$')
+_LD_ISO_DATE_SUB_RE = re.compile(r'(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}')
+_LD_SLUG_ITEM_RE = re.compile(r'^([a-z]{2,})([1-9][0-9]{2,4})$')
 _LD_APPROVED_BY_RE = re.compile(r'^[A-Za-z0-9_.@:-]{1,64}$')
-_LD_APPROVAL_ITEM_RE = re.compile(r'^[A-Za-z0-9_.:/#-]{1,64}$')
 _LD_APPROVAL_ITEM_ID_RE = re.compile(r'^#?([1-9][0-9]{0,6})$')
+_LD_PRIORITY_HINT_RE = re.compile(
+    r"\b(?:keep|only[\s_-]+copy|last[\s_-]+copy|do[\s_-]+not[\s_-]+delete|don['\u2019]?t[\s_-]+delete|still[\s_-]+needed)\b",
+    re.IGNORECASE,
+)
 _LD_CLOSED_ITEMS = frozenset({'done', 'closed', 'cancelled'})
 _LD_CLOSED_REVIEWS = frozenset({'approved', 'closed', 'cancelled', 'waived', 'superseded'})
 _LD_CLOSED_ASKS = frozenset({'answered', 'closed', 'cancelled', 'dismissed'})
@@ -15587,7 +15598,14 @@ _LD_REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
     'resource_tickets': ('seq', 'state', 'resources_json', 'command', 'task', 'job_id'),
 }
 _LD_DYNAMIC_CHARS = frozenset('${}[]*?%()')
-_LD_WORK_DATA_REF_RE = re.compile(r'(?:^|[\s"\'`=:(,;{\[])(?:[^\s"\'`;|&)>]*?/)?work/data(?:/([^\s"\'`;|&)>]*))?')
+_LD_WORK_DATA_REF_RE = re.compile(
+    r'(?:^|[\s"\'`=:(,;{\[])(?:[^\s"\'`;|&)>]*?/)?work/data(?:/([^\s"\'`;|&)>]*)|(?=$|[\s"\'`;|&)>:,\]}]))'
+)
+_LD_FIND_WORK_DATA_BROAD_RE = re.compile(
+    r'\bfind\s+[^\n;|&]*?work/data(?:/?(?:\s|$|["\'`])|/[^\s"\'`;|&)>]*[\$\{\}\[\]\*\?])'
+)
+_LD_RGLOB_RE = re.compile(r'\b(?:rglob|glob\.i?glob|Path\([^\n]*?\)\.glob)\s*\(')
+_LD_IMPORTLIB_RE = re.compile(r'\b(?:importlib\.import_module|__import__)\s*\(')
 _LD_DATE_PREFIX_RE = re.compile(r'(?<![0-9A-Za-z_])((?:19|20)[0-9]{2}/[01][0-9]/[0-3][0-9])(?:/([^\s"\'`;|&)>]*))?')
 _LD_DATA_FILE_RE = re.compile(
     r'(?:^|[\s"\'`=:(,;])((?:/|\./|\.\./)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:json|txt|list|yaml|yml|csv|tsv|cfg))(?=$|[\s"\'`;|&),:\]])',
@@ -15596,6 +15614,10 @@ _LD_DATA_FILE_RE = re.compile(
 _LD_ABS_PATH_RE = re.compile(r'(?:^|[\s"\'`=:(,;])(/[A-Za-z0-9_./+-]{2,})(?=$|[\s"\'`;|&),:\]])')
 _LD_SCRIPT_NAME_RE = re.compile(r'(?:^|[\s"\'`=:(,;/])([^\s"\'`;|&),:]*?\.(?:sh|py|bash))(?=$|[\s"\'`;|&),:\]])')
 _LD_HARD_SCRIPT_FAIL_REASONS = frozenset({'unreadable', 'truncated', 'non_regular', 'max_depth_exceeded', 'file_cap_exceeded'})
+_LD_OPEN_ITEM_SKIP_DIRS = frozenset({
+    '.git', 'gc-archive', 'host-gc', 'host-storage', 'remote-units',
+    'target', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages',
+})
 _LD_ROWS_JSON_MAX, _LD_NOTE_MAX = 16 << 20, 512 << 10
 _LD_SCAN_MAX_DEPTH, _LD_SCAN_MAX_ENTRIES = 16, 200_000
 
@@ -15617,7 +15639,7 @@ def _ld_kept_entry(target: str, rel: str, reasons: list[str], *, bytes_val: int 
     return item | ({'meta': meta} if meta else {})
 
 
-def normalize_approval_provenance(approved_by, approval_item) -> tuple[str, str, int | None]:
+def normalize_approval_provenance(approved_by, approval_item) -> tuple[str, str, int]:
     """Validate required ``--approved-by`` and ``--approval-item`` provenance for ``--class logit-dumps``."""
     if not isinstance(approved_by, str) or not approved_by.strip():
         raise ValueError('--class logit-dumps requires non-empty --approved-by <WHO>')
@@ -15626,10 +15648,12 @@ def normalize_approval_provenance(approved_by, approval_item) -> tuple[str, str,
     who, item = approved_by.strip(), approval_item.strip()
     if not _LD_APPROVED_BY_RE.fullmatch(who) or not any(ch.isalnum() for ch in who):
         raise ValueError(f'invalid --approved-by {approved_by!r}: use 1-64 safe chars [A-Za-z0-9_.@:-]')
-    if not _LD_APPROVAL_ITEM_RE.fullmatch(item) or not any(ch.isalnum() for ch in item):
-        raise ValueError(f'invalid --approval-item {approval_item!r}: use 1-64 safe chars [A-Za-z0-9_.:/#-]')
     m = _LD_APPROVAL_ITEM_ID_RE.fullmatch(item)
-    return who, item, (int(m.group(1)) if m is not None else None)
+    if m is None:
+        raise ValueError(
+            f'invalid --approval-item {approval_item!r}: expected a positive PeerSwarm item ID (e.g. 1777 or #1777)'
+        )
+    return who, item, int(m.group(1))
 
 
 def normalize_approved_logit_runs(raw_runs) -> list[str]:
@@ -15693,6 +15717,7 @@ class _ApprovedRunKeys:
     run_name: str
     path_variants: tuple[str, ...]
     name_tokens: tuple[str, ...]
+    fast_needles: tuple[str, ...]
 
 
 def _build_approved_run_keys(approved_rel: str, work_data_dir: Path) -> _ApprovedRunKeys:
@@ -15720,16 +15745,78 @@ def _build_approved_run_keys(approved_rel: str, work_data_dir: Path) -> _Approve
             toks.append(sub_rel)
         if len(parts[-1]) >= 6:
             _add(parts[-1])
-    return _ApprovedRunKeys(approved_rel, parts, root_parts, run_name, path_variants, tuple(toks))
+    fast_needles = tuple(dict.fromkeys((run_name.lower(), *toks)))
+    return _ApprovedRunKeys(approved_rel, parts, root_parts, run_name, path_variants, tuple(toks), fast_needles)
 
 
 def _ld_mentions_run(text: str, keys: _ApprovedRunKeys) -> bool:
     if not text:
         return False
+    low = text.lower()
+    if not any(n in low for n in keys.fast_needles):
+        return False
     if any(_mentions_path(text, pv) for pv in keys.path_variants):
         return True
-    low = text.lower()
     return any(('/' in t and _mentions_path(low, t)) or ('/' not in t and _mentions_token(low, t)) for t in keys.name_tokens)
+
+
+def _ld_mentions_item_id(text: str, item_ids: set[int] | frozenset[int]) -> int | None:
+    if not text or not item_ids:
+        return None
+    for pat in (r'(?<![A-Za-z0-9_])#([1-9][0-9]{0,6})(?![0-9])', r'(?<![A-Za-z0-9_])item\s+#?([1-9][0-9]{0,6})(?![0-9])'):
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = int(m.group(1))
+            if val in item_ids:
+                return val
+    return None
+
+
+def _ld_run_name_item_ids(run_name: str, known_ids: set[int]) -> set[int]:
+    if not run_name or not known_ids:
+        return set()
+    segs = [s for s in _LD_SEG_SPLIT_RE.split(_LD_ISO_DATE_SUB_RE.sub(' ', run_name.lower())) if s]
+    found: set[int] = set()
+    for idx, seg in enumerate(segs):
+        m = _LD_SLUG_ITEM_RE.fullmatch(seg)
+        if m is not None:
+            if m.group(1) not in _LD_NON_ITEM_PREFIXES and int(m.group(2)) in known_ids:
+                found.add(int(m.group(2)))
+        elif seg.isdigit() and 2 <= len(seg) <= 5 and (idx == 0 or segs[idx - 1] not in _LD_NON_ITEM_PREFIXES):
+            if int(seg) in known_ids:
+                found.add(int(seg))
+    return found
+
+
+def _ld_extract_priority_warning(text: str) -> str:
+    """Return every warning paragraph/line matching keep/only-copy/do-not-delete/last-copy/still-needed IN FULL."""
+    if not text or not _LD_PRIORITY_HINT_RE.search(text):
+        return ''
+    hits: list[str] = []
+
+    def _add_chunk(chunk: str) -> None:
+        flat = ' '.join(chunk.split())
+        if not flat or not _LD_PRIORITY_HINT_RE.search(flat):
+            return
+        if len(flat) > 8192 and flat[:1] in ('{', '['):
+            segs = [s.strip() for s in re.split(r'(?<=[.!?])\s+|,\s*(?=")', flat) if s.strip() and _LD_PRIORITY_HINT_RE.search(s)]
+            for seg in (segs or [flat]):
+                if seg not in hits:
+                    hits.append(seg)
+        elif flat not in hits:
+            hits.append(flat)
+
+    for para in re.split(r'\n\s*\n', text):
+        if not _LD_PRIORITY_HINT_RE.search(para):
+            continue
+        plines = [ln for ln in para.splitlines() if ln.strip()]
+        is_list_block = any(ln.lstrip().startswith(('- ', '* ', '• ')) for ln in plines)
+        if len(plines) <= 4 and not is_list_block:
+            _add_chunk(para)
+        else:
+            for ln in plines:
+                if _LD_PRIORITY_HINT_RE.search(ln):
+                    _add_chunk(ln)
+    return ' | '.join(hits)
 
 
 def _ld_snippet(text: str, keys: _ApprovedRunKeys | None = None, *, max_len: int = 140) -> str:
@@ -15890,18 +15977,27 @@ def _open_dir_chain_nofollow(base_dir: Path, rel_parts: tuple[str, ...], root_de
         raise
 
 
-def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str = '') -> set[str]:
-    """Extract concrete work/data-relative prefixes; stops before dynamic shell/Python syntax to protect ancestors."""
+def _extract_work_data_prefixes_and_broad(
+    text: str, work_data_dir: Path, *, workdir: str = '',
+) -> tuple[set[str], set[str]]:
+    """Extract concrete work/data-relative prefixes plus broad work/data root reference markers (for warnings)."""
     prefixes: set[str] = set()
+    broad_kinds: set[str] = set()
     if not text:
-        return prefixes
+        return prefixes, broad_kinds
     real_wd = real(work_data_dir)
-    if re.search(r'\bfind\s+[^\n;|&]*?work/data(?:\s|$|["\'])', text):
-        prefixes.add('')
+    if _LD_FIND_WORK_DATA_BROAD_RE.search(text):
+        broad_kinds.add('find_work_data')
+    has_rglob = bool(_LD_RGLOB_RE.search(text))
 
     def _add_tail(raw_tail: str | None) -> None:
+        tail = (raw_tail or '').strip().lstrip('/')
+        if not tail:
+            broad_kinds.add('work_data_rglob' if has_rglob else 'work_data_root_ref')
+            return
         clean: list[str] = []
-        for seg in (raw_tail or '').strip().lstrip('/').split('/'):
+        hit_dyn = False
+        for seg in tail.split('/'):
             if not seg or seg == '.':
                 continue
             if seg == '..':
@@ -15909,10 +16005,13 @@ def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str 
                     clean.pop()
                 break
             if any(ch in _LD_DYNAMIC_CHARS for ch in seg):
+                hit_dyn = True
                 break
             clean.append(seg)
         if clean:
             prefixes.add('/'.join(clean))
+        else:
+            broad_kinds.add('dynamic_work_data_root' if hit_dyn else ('work_data_rglob' if has_rglob else 'work_data_root_ref'))
 
     for base in dict.fromkeys((str(work_data_dir).rstrip('/'), str(real_wd).rstrip('/'))):
         start, blen = 0, len(base)
@@ -15923,6 +16022,8 @@ def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str 
                 while end < len(text) and text[end] not in ' \t\r\n"\'`;|&)>':
                     end += 1
                 _add_tail(text[after + 1:end])
+            elif after >= len(text) or text[after] in ' \t\r\n"\'`;|&)>:,]}':
+                broad_kinds.add('work_data_rglob' if has_rglob else 'work_data_root_ref')
             start = idx + 1
     for m in _LD_WORK_DATA_REF_RE.finditer(text):
         if m.start() == 0 or text[m.start() - 1] not in '%#':
@@ -15941,9 +16042,16 @@ def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str 
         if not c.startswith('/mnt/') and os.path.lexists(c):
             with contextlib.suppress(OSError, ValueError):
                 res = real(Path(c))
-                if res != real_wd and inside(res, real_wd):
+                if res == real_wd:
+                    broad_kinds.add('work_data_rglob' if has_rglob else 'work_data_root_ref')
+                elif inside(res, real_wd):
                     prefixes.add(res.relative_to(real_wd).as_posix())
-    return prefixes
+    return prefixes, broad_kinds
+
+
+def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str = '') -> set[str]:
+    """Extract concrete work/data-relative prefixes; stops before dynamic shell/Python syntax to protect ancestors."""
+    return _extract_work_data_prefixes_and_broad(text, work_data_dir, workdir=workdir)[0]
 
 
 def _scan_local_python_imports(
@@ -15991,6 +16099,56 @@ def _scan_local_python_imports(
     return loaded, failures
 
 
+def _extract_extless_scripts(cmd: str, _depth: int = 0) -> list[str]:
+    """Find extensionless script paths explicitly passed to shell/python/source (ignoring -c/-m)."""
+    if not cmd or _depth > 2:
+        return []
+    out: list[str] = []
+    for seg in re.split(r'(?:&&|\|\||[;|\n])', cmd):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            continue
+        i = 0
+        while i < len(toks):
+            base = os.path.basename(toks[i])
+            if base in ('bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'):
+                j = i + 1
+                is_inline = False
+                inline_arg: str | None = None
+                while j < len(toks):
+                    t = toks[j]
+                    if t == '--':
+                        j += 1
+                        break
+                    if t in ('-c', '-m', '--command') or (t.startswith('-') and not t.startswith('--') and ('c' in t[1:] or 'm' in t[1:])):
+                        is_inline = True
+                        if t != '-m' and 'm' not in t[1:] and j + 1 < len(toks):
+                            inline_arg = toks[j + 1]
+                        break
+                    if t.startswith('-'):
+                        j += 1
+                        continue
+                    break
+                if is_inline:
+                    if inline_arg:
+                        out.extend(_extract_extless_scripts(inline_arg, _depth + 1))
+                elif j < len(toks):
+                    cand = toks[j].strip()
+                    if (
+                        cand and cand != '-' and not cand.startswith(('-', '/dev/'))
+                        and not cand.endswith(_JOB_SCRIPT_EXTENSIONS)
+                        and not any(c in _LD_DYNAMIC_CHARS for c in cand)
+                        and cand not in out
+                    ):
+                        out.append(cand)
+            i += 1
+    return out
+
+
 def _scan_running_jobs_for_work_data(
     active_jobs: list[dict], active_leases: list[dict], work_data_dir: Path,
     coordinator_host: str, repo_root: Path | None, run_keys: dict[str, _ApprovedRunKeys],
@@ -16005,11 +16163,13 @@ def _scan_running_jobs_for_work_data(
         if msg not in run_blocks[rel]:
             run_blocks[rel].append(msg)
 
-    def _inspect(label: str, text: str, workdir: str, *, scan_lists: bool) -> None:
+    def _inspect(label: str, text: str, workdir: str, *, scan_lists: bool, broad_out: set[str]) -> None:
         if not text:
             return
         job_refs.append((label, None, text))
-        job_refs.extend((label, pr, '') for pr in _extract_work_data_prefixes(text, real_wd, workdir=workdir))
+        prefs, bk = _extract_work_data_prefixes_and_broad(text, real_wd, workdir=workdir)
+        job_refs.extend((label, pr, '') for pr in prefs)
+        broad_out.update(bk)
         if not scan_lists:
             return
         for m in _LD_DATA_FILE_RE.finditer(text):
@@ -16025,7 +16185,9 @@ def _scan_running_jobs_for_work_data(
                     content, rstatus = _read_bounded_text(rp, _LD_NOTE_MAX)
                     if rstatus in ('ok', 'truncated') and content:
                         job_refs.append((f'{label}:list({rp.name})', None, content))
-                        job_refs.extend((f'{label}:list({rp.name})', pr, '') for pr in _extract_work_data_prefixes(content, real_wd, workdir=str(rp.parent)))
+                        lprefs, lbk = _extract_work_data_prefixes_and_broad(content, real_wd, workdir=str(rp.parent))
+                        job_refs.extend((f'{label}:list({rp.name})', pr, '') for pr in lprefs)
+                        broad_out.update(lbk)
                     elif rstatus.startswith('unreadable:'):
                         host_errors.append(f'active_job_data_list_unreadable:{label}:{rp}')
 
@@ -16046,18 +16208,23 @@ def _scan_running_jobs_for_work_data(
 
     for j in active_jobs:
         label, jwd, jcmd, is_local = f'active_job:#{j["id"]}({j["name"]})', j['workdir'], j['command'], j['host'] in local_hosts
+        broad_kinds: set[str] = set()
         if jwd.startswith('/') and not jwd.startswith('/mnt/'):
             with contextlib.suppress(OSError, ValueError):
                 rwd = real(Path(jwd))
-                if rwd != real_wd and inside(rwd, real_wd):
+                if rwd == real_wd:
+                    broad_kinds.add('work_data_root_ref')
+                elif inside(rwd, real_wd):
                     job_refs.append((label, rwd.relative_to(real_wd).as_posix(), ''))
-        _inspect(label, f'{j["name"]}\n{jwd}\n{jcmd}', jwd, scan_lists=is_local)
+        _inspect(label, f'{j["name"]}\n{jwd}\n{jcmd}', jwd, scan_lists=is_local, broad_out=broad_kinds)
         if not is_local:
             if cscripts := [m.group(1) for m in _LD_SCRIPT_NAME_RE.finditer(jcmd)]:
                 warnings.append(f'unread_running_job_script:{label}:remote_host({j["host"]}):{", ".join(cscripts[:3])}' + (f' (+{len(cscripts) - 3} more)' if len(cscripts) > 3 else ''))
                 for rel, keys in run_keys.items():
                     if any(_fail_touches_run(cs, '', jwd, jcmd, rel, keys) for cs in cscripts):
                         _add_block(rel, f'active_job_script_unreadable:{label}:remote_host({j["host"]}):{cscripts[0]}')
+            if broad_kinds:
+                warnings.append(f'broad_work_data_ref:{label}: touches work/data broadly ({", ".join(sorted(broad_kinds))}); verify job does not use approved runs')
             continue
 
         smeta: dict = {}
@@ -16068,16 +16235,40 @@ def _scan_running_jobs_for_work_data(
         seen_py, scanned_scripts = set(), list(smeta.get('scanned_scripts') or ())
         py_sources = [(sp.parent, txt) for sp, txt in scanned_scripts if sp.suffix == '.py']
         for sp, txt in scanned_scripts:
-            _inspect(label, txt, str(sp.parent), scan_lists=True)
+            _inspect(label, txt, str(sp.parent), scan_lists=True, broad_out=broad_kinds)
             if sp.suffix == '.py':
                 seen_py.add(sp)
+        for extless in _extract_extless_scripts(jcmd):
+            if _is_container_internal_path(Path(extless)):
+                continue
+            cand = Path(os.path.normpath(extless if extless.startswith('/') else os.path.join(jwd or str(repo_root or ''), extless)))
+            if str(cand).startswith('/mnt/'):
+                continue
+            if _is_allowed_script_path(cand, job_allowed) and os.path.lexists(cand):
+                with contextlib.suppress(OSError):
+                    rcand = Path(os.path.realpath(cand))
+                    if _is_allowed_script_path(rcand, job_allowed) and not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
+                        txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
+                        if st_e == 'ok':
+                            _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
+                        else:
+                            scan_failures.append({'script': str(rcand), 'reason': st_e, 'detail': det_e})
+            elif not cand.is_dir():
+                scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless script not read: {extless}'})
         if 'import ' in jcmd and jwd.startswith('/') and not jwd.startswith('/mnt/') and Path(jwd).is_dir():
             py_sources.append((Path(os.path.normpath(jwd)), jcmd))
+        has_dynamic_import = bool(_LD_IMPORTLIB_RE.search(jcmd))
         for bdir, src_t in py_sources:
+            if _LD_IMPORTLIB_RE.search(src_t):
+                has_dynamic_import = True
             imp_l, imp_f = _scan_local_python_imports(src_t, bdir, jwd, job_allowed, seen_py)
             for ip, it in imp_l:
-                _inspect(f'{label}:import({ip.name})', it, str(ip.parent), scan_lists=True)
+                if _LD_IMPORTLIB_RE.search(it):
+                    has_dynamic_import = True
+                _inspect(f'{label}:import({ip.name})', it, str(ip.parent), scan_lists=True, broad_out=broad_kinds)
             scan_failures.extend(imp_f)
+        if has_dynamic_import:
+            scan_failures.append({'script': 'importlib', 'reason': 'dynamic_import', 'detail': 'dynamic Python import (importlib/__import__)'})
         if not scan_failures and not scanned_scripts:
             unscanned = [
                 tok for m in _LD_SCRIPT_NAME_RE.finditer(jcmd)
@@ -16101,9 +16292,15 @@ def _scan_running_jobs_for_work_data(
                         if _fail_touches_run(script_s, detail, jwd, jcmd, rel, keys):
                             _add_block(rel, f'active_job_script_unreadable:{label}:{reason}:{script_s}')
             warnings.append(f'unread_running_job_script:{label}: {"; ".join(brief)}' + (f' (+{len(scan_failures) - len(brief)} more)' if len(scan_failures) > len(brief) else ''))
+        if broad_kinds:
+            warnings.append(f'broad_work_data_ref:{label}: touches work/data broadly ({", ".join(sorted(broad_kinds))}); verify job does not use approved runs')
 
     for ls in active_leases:
-        _inspect(f'active_resource_lease:#{ls["seq"]}', f'{ls["task"]}\n{ls["resources_json"]}\n{ls["command"]}', '', scan_lists=False)
+        lbroad: set[str] = set()
+        llabel = f'active_resource_lease:#{ls["seq"]}'
+        _inspect(llabel, f'{ls["task"]}\n{ls["resources_json"]}\n{ls["command"]}', '', scan_lists=False, broad_out=lbroad)
+        if lbroad:
+            warnings.append(f'broad_work_data_ref:{llabel}: touches work/data broadly ({", ".join(sorted(lbroad))}); verify lease does not use approved runs')
     return job_refs, run_blocks, host_errors, warnings
 
 
@@ -16130,16 +16327,140 @@ def _open_validated_ld_db(db_path: Path) -> tuple[sqlite3.Connection, dict[str, 
         raise LivenessError(f'failed validating PeerSwarm DB schema ({db_path}): {err}') from err
 
 
-def validate_logit_dump_db_schema(db_path: Path) -> dict[str, set[str]]:
+def _validate_ld_approval_item_exists(conn: sqlite3.Connection, approval_item_id: int, db_path: Path) -> None:
+    try:
+        row = conn.execute('SELECT 1 FROM items WHERE id = ? LIMIT 1', (approval_item_id,)).fetchone()
+    except sqlite3.Error as err:
+        raise LivenessError(f'failed validating --approval-item #{approval_item_id} against {db_path}: {err}') from err
+    if row is None:
+        raise ValueError(
+            f'--approval-item #{approval_item_id} does not exist in PeerSwarm DB items table ({db_path})'
+        )
+
+
+def validate_logit_dump_db_schema(db_path: Path, *, approval_item_id: int | None = None) -> dict[str, set[str]]:
     conn, cols = _open_validated_ld_db(db_path)
-    conn.close()
-    return cols
+    try:
+        if approval_item_id is not None:
+            _validate_ld_approval_item_exists(conn, approval_item_id, db_path)
+        return cols
+    finally:
+        conn.close()
+
+
+def _scan_docs_for_logit_runs(
+    repo_root: Path | None, run_keys: dict[str, _ApprovedRunKeys],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    warn_out: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    open_out: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    if repo_root is None or not _is_real_dir(repo_root / 'docs'):
+        return warn_out, open_out
+    real_docs = real(repo_root / 'docs')
+    for cur_root, dirnames, filenames in os.walk(real_docs, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(('.md', '.txt', '.json', '.yaml', '.yml', '.toml', '.rst')):
+                continue
+            p = Path(cur_root) / fn
+            text, st = _read_bounded_text(p, _JOB_SCRIPT_MAX_BYTES)
+            if st not in ('ok', 'truncated') or not text:
+                continue
+            rel_doc = f'docs/{p.relative_to(real_docs).as_posix()}'
+            for rel, keys in run_keys.items():
+                if not _ld_mentions_run(text, keys):
+                    continue
+                if wtxt := _ld_extract_priority_warning(text):
+                    line = f'WARNING: doc {rel_doc}: "{wtxt}"'
+                    if line not in warn_out[rel]:
+                        warn_out[rel].append(line)
+                else:
+                    line = f'doc {rel_doc}: "{_ld_snippet(text, keys)}"'
+                    if line not in open_out[rel] and len(open_out[rel]) < 32:
+                        open_out[rel].append(line)
+    return warn_out, open_out
+
+
+def _scan_open_item_files_for_logit_runs(
+    real_wd: Path, run_keys: dict[str, _ApprovedRunKeys], open_item_data_dirs: set[str],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    warn_out: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    open_out: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    approved_set = set(run_keys)
+
+    def _check_file(fpath: Path) -> None:
+        txt, st = _read_bounded_text(fpath, _LD_NOTE_MAX)
+        if st not in ('ok', 'truncated') or not txt:
+            return
+        rel_f = fpath.relative_to(real_wd).as_posix()
+        for rel, keys in run_keys.items():
+            if not _ld_mentions_run(txt, keys):
+                continue
+            if wtxt := _ld_extract_priority_warning(txt):
+                line = f'WARNING: open-item file {rel_f}: "{wtxt}"'
+                if line not in warn_out[rel]:
+                    warn_out[rel].append(line)
+            else:
+                line = f'open-item file {rel_f}: "{_ld_snippet(txt, keys)}"'
+                if line not in open_out[rel] and len(open_out[rel]) < 32:
+                    open_out[rel].append(line)
+
+    def _is_bare_date_dir(rel_s: str) -> bool:
+        ps = tuple(rel_s.split('/'))
+        return (bool(_LD_YEAR_RE.fullmatch(ps[0])) and len(ps) < 4) or (bool(_LD_ISO_DATE_RE.fullmatch(ps[0])) and len(ps) < 2)
+
+    for open_rel in sorted(open_item_data_dirs):
+        if not open_rel or open_rel in approved_set or _is_bare_date_dir(open_rel):
+            continue
+        cand_open = real_wd / open_rel
+        if cand_open.is_file() and not cand_open.is_symlink():
+            _check_file(cand_open)
+            cand_open = cand_open.parent
+            if not inside(cand_open, real_wd) or cand_open == real_wd or _is_bare_date_dir(cand_open.relative_to(real_wd).as_posix()):
+                continue
+        if not _is_real_dir(cand_open):
+            continue
+        rodir = real(cand_open)
+        if not inside(rodir, real_wd) or rodir == real_wd:
+            continue
+        ostack, ocount = [(rodir, 0)], 0
+        while ostack and ocount < 4096:
+            cdir, odepth = ostack.pop()
+            if odepth > 4:
+                continue
+            try:
+                with os.scandir(cdir) as it:
+                    for e in it:
+                        ocount += 1
+                        if ocount > 4096:
+                            break
+                        with contextlib.suppress(OSError):
+                            if e.is_symlink():
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                if e.name not in _LD_OPEN_ITEM_SKIP_DIRS and not e.name.startswith('.'):
+                                    ep = Path(e.path)
+                                    erel = ep.relative_to(real_wd).as_posix()
+                                    if erel not in approved_set:
+                                        ostack.append((ep, odepth + 1))
+                            elif e.is_file(follow_symlinks=False):
+                                low = e.name.lower()
+                                if (
+                                    low.endswith(('.json', '.txt', '.md', '.yaml', '.yml', '.toml', '.log'))
+                                    or low in ('readme', 'notes', 'note')
+                                    or low.startswith(('readme.', 'notes.', 'note.'))
+                                ):
+                                    _check_file(Path(e.path))
+            except OSError:
+                continue
+    return warn_out, open_out
 
 
 def load_logit_dump_evidence(
     db_path: Path, approved_runs: list[str], work_data_dir: Path, *,
     coordinator_host: str = 'raptor', repo_root: Path | None = None,
-    collect_hints: bool = True, approval_item_id: int | None = None,
+    collect_hints: bool = True, collect_priority_warnings: bool = True,
+    approval_item_id: int | None = None,
+    extra_assoc_ids_by_run: dict[str, set[int]] | None = None,
     ignore_job_ids: set[int] | frozenset[int] = frozenset(),
     ignore_ticket_seqs: set[int] | frozenset[int] = frozenset(),
 ) -> dict:
@@ -16148,6 +16469,9 @@ def load_logit_dump_evidence(
     skip_jids = set(ignore_job_ids) | ({int(e)} if (e := (os.environ.get('PEERSWARM_JOB_ID') or '').strip()).isdigit() else set())
     skip_tseqs = set(ignore_ticket_seqs)
     try:
+        if approval_item_id is not None:
+            _validate_ld_approval_item_exists(conn, approval_item_id, db_path)
+
         def _query(sql: str, label: str) -> list[tuple]:
             try:
                 return conn.execute(sql).fetchall()
@@ -16160,7 +16484,8 @@ def load_logit_dump_evidence(
             except (TypeError, ValueError):
                 return None
 
-        run_keys = {rel: _build_approved_run_keys(rel, work_data_dir) for rel in approved_runs}
+        real_wd = real(work_data_dir)
+        run_keys = {rel: _build_approved_run_keys(rel, real_wd) for rel in approved_runs}
         active_jobs = [
             {'id': jid, 'name': str(jn or ''), 'host': str(jh or 'local').strip(), 'workdir': str(jwd or '').strip(),
              'locks_json': str(jlk or '[]'), 'command': str(jcmd or ''), 'status': str(jst or '').strip().lower(), 'item_id': _pid(jiid)}
@@ -16178,47 +16503,155 @@ def load_logit_dump_evidence(
             ) if (lseq := _pid(lseq_r) or 0) not in skip_tseqs and ((ljid := _pid(ljid_r)) is None or ljid not in skip_jids)
         ]
         job_refs, job_run_blocks, job_host_errors, job_warnings = _scan_running_jobs_for_work_data(
-            active_jobs, active_leases, work_data_dir, coordinator_host, repo_root, run_keys,
+            active_jobs, active_leases, real_wd, coordinator_host, repo_root, run_keys,
         )
 
-        db_hints_by_run: dict[str, list[str]] = {rel: [] for rel in approved_runs}
-        if collect_hints:
-            open_h, other_h, item_st = {r: [] for r in approved_runs}, {r: [] for r in approved_runs}, {}
-
-            def _hint(is_open: bool, prefix: str, blob: str, iid: int | None) -> None:
-                if not blob or not blob.strip() or (approval_item_id is not None and iid == approval_item_id):
-                    return
-                for rel, keys in run_keys.items():
-                    if _ld_mentions_run(blob, keys):
-                        line, bkt = f'{prefix}: "{_ld_snippet(blob, keys)}"', (open_h[rel] if is_open else other_h[rel])
-                        if line not in bkt and len(bkt) < 32:
-                            bkt.append(line)
+        warn_h: dict[str, list[str]] = {r: [] for r in approved_runs}
+        open_h: dict[str, list[str]] = {r: [] for r in approved_runs}
+        other_h: dict[str, list[str]] = {r: [] for r in approved_runs}
+        if collect_hints or collect_priority_warnings:
+            item_st: dict[int, str] = {}
+            item_summary: dict[int, str] = {}
+            all_item_ids: set[int] = set()
+            open_item_ids: set[int] = set()
+            open_item_data_dirs: set[str] = set()
+            assoc_ids: dict[str, set[int]] = {
+                rel: set((extra_assoc_ids_by_run or {}).get(rel) or ()) for rel in approved_runs
+            }
+            # records: (iid, is_open, is_owner_table, prefix, blob)
+            records: list[tuple[int | None, bool, bool, str, str]] = []
 
             for r in _query('SELECT id, status, title, body, worktree_path, branch FROM items', 'items'):
                 if (iid := _pid(r[0])) is not None:
-                    item_st[iid] = st_s = str(r[1] or '').strip().lower()
-                    _hint(st_s not in _LD_CLOSED_ITEMS, f'db item #{iid} ({st_s})', '\n'.join(str(x or '') for x in r[2:]), iid)
+                    st_s = str(r[1] or '').strip().lower()
+                    item_st[iid] = st_s
+                    all_item_ids.add(iid)
+                    is_open = st_s not in _LD_CLOSED_ITEMS
+                    if is_open:
+                        open_item_ids.add(iid)
+                    blob = '\n'.join(str(x or '') for x in r[2:])
+                    item_summary[iid] = ' | '.join(str(x or '').strip() for x in r[2:4] if str(x or '').strip())
+                    if collect_hints and is_open and iid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                        open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
+                    records.append((iid, is_open, True, f'db item #{iid} ({st_s})', blob))
+            for rel, keys in run_keys.items():
+                assoc_ids[rel].update(_ld_run_name_item_ids(keys.run_name, all_item_ids))
             for ciid_r, body in _query('SELECT item_id, body FROM item_comments', 'item_comments'):
-                ciid, st_s = _pid(ciid_r), item_st.get(_pid(ciid_r) or -1, 'unknown')
-                _hint(st_s not in _LD_CLOSED_ITEMS, f'db comment on #{ciid} ({st_s})', str(body or ''), ciid)
+                ciid = _pid(ciid_r)
+                st_s = item_st.get(ciid or -1, 'unknown')
+                is_open = st_s not in _LD_CLOSED_ITEMS
+                blob = str(body or '')
+                if collect_hints and is_open and ciid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                    open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
+                records.append((ciid, is_open, False, f'db comment on #{ciid} ({st_s})', blob))
             for aiid_r, relp, desc, title in _query('SELECT item_id, rel_path, description, title FROM artifacts', 'artifacts'):
-                aiid, st_s = _pid(aiid_r), item_st.get(_pid(aiid_r) or -1, 'unknown')
-                _hint(st_s not in _LD_CLOSED_ITEMS, f'db artifact on #{aiid} ({st_s})', '\n'.join(str(x or '') for x in (relp, title, desc)), aiid)
+                aiid = _pid(aiid_r)
+                st_s = item_st.get(aiid or -1, 'unknown')
+                is_open = st_s not in _LD_CLOSED_ITEMS
+                blob = '\n'.join(str(x or '') for x in (relp, title, desc))
+                if collect_hints and is_open and aiid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                    open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
+                records.append((aiid, is_open, True, f'db artifact on #{aiid} ({st_s})', blob))
             for rid_r, rst, rart, rbr, riid_r, rsum, rrep in _query('SELECT id, status, artifact_path, branch, item_id, summary, report_path FROM reviews', 'reviews'):
                 rid, riid, rst_s = _pid(rid_r) or 0, _pid(riid_r), str(rst or '').strip().lower()
-                _hint(rst_s not in _LD_CLOSED_REVIEWS and not (riid is not None and item_st.get(riid) in _LD_CLOSED_ITEMS),
-                      f'db review #{rid} ({rst_s})', '\n'.join(str(x or '') for x in (rart, rbr, rsum, rrep)), riid)
+                is_open = rst_s not in _LD_CLOSED_REVIEWS and not (riid is not None and item_st.get(riid) in _LD_CLOSED_ITEMS)
+                records.append((riid, is_open, False, f'db review #{rid} ({rst_s})', '\n'.join(str(x or '') for x in (rart, rbr, rsum, rrep))))
             has_ans = 'answer' in table_cols['operator_asks']
             for arow in _query('SELECT status, subject, body, artifact_path, item_id' + (', answer' if has_ans else '') + ' FROM operator_asks', 'operator_asks'):
-                ast_s, parts = str(arow[0] or '').strip().lower(), [str(x or '') for x in arow[1:4]] + ([f'answer={arow[5]}'] if has_ans and arow[5] else [])
-                _hint(ast_s not in _LD_CLOSED_ASKS, f'db operator_ask ({ast_s})', ' | '.join(p for p in parts if p.strip()), _pid(arow[4]))
+                ast_s = str(arow[0] or '').strip().lower()
+                parts = [str(x or '') for x in arow[1:4]] + ([f'answer={arow[5]}'] if has_ans and arow[5] else [])
+                records.append((_pid(arow[4]), ast_s not in _LD_CLOSED_ASKS, False, f'db operator_ask ({ast_s})', '\n'.join(p for p in parts if p.strip())))
             for m_ack, m_subj, m_body, m_art, _mk, miid_r in _query('SELECT acked_at, subject, body, artifact_path, kind, item_id FROM messages', 'messages'):
                 is_open = not (m_ack is not None and str(m_ack).strip())
-                _hint(is_open, f'db message ({"unacked" if is_open else "acked"})', '\n'.join(str(x or '') for x in (m_subj, m_body, m_art)), _pid(miid_r))
-            db_hints_by_run = {rel: open_h[rel] + other_h[rel] for rel in approved_runs}
+                records.append((_pid(miid_r), is_open, False, f'db message ({"unacked" if is_open else "acked"})', '\n'.join(str(x or '') for x in (m_subj, m_body, m_art))))
 
+            matched_direct: set[tuple[str, int]] = set()
+            all_fast_needles = tuple(dict.fromkeys(n for keys in run_keys.values() for n in keys.fast_needles))
+            # Pass 1: direct run mentions (priority warnings ALWAYS included in full, incl. approval_item!).
+            for rec_idx, (iid, is_open, is_owner_tbl, prefix, blob) in enumerate(records):
+                if not blob:
+                    continue
+                low_blob = blob.lower()
+                if not any(n in low_blob for n in all_fast_needles):
+                    continue
+                is_approval = approval_item_id is not None and iid == approval_item_id
+                wtxt: str | None = None
+                for rel, keys in run_keys.items():
+                    if not _ld_mentions_run(blob, keys):
+                        continue
+                    matched_direct.add((rel, rec_idx))
+                    if is_owner_tbl and iid is not None and not is_approval:
+                        assoc_ids[rel].add(iid)
+                    if wtxt is None:
+                        wtxt = _ld_extract_priority_warning(blob)
+                    if wtxt:
+                        lbl = f'{prefix} [approval_item]' if is_approval else prefix
+                        line = f'WARNING: {lbl}: "{wtxt}"'
+                        if line not in warn_h[rel]:
+                            warn_h[rel].append(line)
+                    elif collect_hints and not is_approval:
+                        line = f'{prefix}: "{_ld_snippet(blob, keys)}"'
+                        bkt = open_h[rel] if is_open else other_h[rel]
+                        if line not in bkt and len(bkt) < 32:
+                            bkt.append(line)
+
+            # Pass 2: associated item IDs (open-item hint, #<id> / "item <id>" refs, and warnings on assoc items).
+            for rel, aids in assoc_ids.items():
+                if not aids:
+                    continue
+                if collect_hints:
+                    for aid in sorted(aids):
+                        if aid in open_item_ids:
+                            line = f'associated open item #{aid} ({item_st[aid]}): "{_ld_snippet(item_summary.get(aid, ""))}"'
+                            if line not in open_h[rel] and len(open_h[rel]) < 32:
+                                open_h[rel].append(line)
+                aid_strs = tuple(str(a) for a in sorted(aids))
+                aid_re = re.compile(
+                    r'(?<![A-Za-z0-9_])(?:#|item\s+#?)(' + '|'.join(aid_strs) + r')(?![0-9])',
+                    re.IGNORECASE,
+                )
+                for rec_idx, (iid, is_open, _is_owner_tbl, prefix, blob) in enumerate(records):
+                    on_assoc = iid is not None and iid in aids
+                    if (not is_open and not on_assoc) or (rel, rec_idx) in matched_direct or not blob:
+                        continue
+                    ref_hit: int | None = None
+                    if not on_assoc:
+                        if not any(s in blob for s in aid_strs):
+                            continue
+                        m_id = aid_re.search(blob)
+                        if m_id is None:
+                            continue
+                        ref_hit = int(m_id.group(1))
+                    is_approval = approval_item_id is not None and iid == approval_item_id
+                    wtxt = _ld_extract_priority_warning(blob)
+                    if wtxt and (on_assoc or is_open):
+                        lbl = f'{prefix} [approval_item]' if is_approval else prefix
+                        tag = f' (refs #{ref_hit})' if (ref_hit is not None and not on_assoc) else ''
+                        line = f'WARNING: {lbl}{tag}: "{wtxt}"'
+                        if line not in warn_h[rel]:
+                            warn_h[rel].append(line)
+                    elif collect_hints and is_open and not is_approval and ref_hit is not None:
+                        line = f'{prefix} (refs #{ref_hit}): "{_ld_snippet(blob)}"'
+                        if line not in open_h[rel] and len(open_h[rel]) < 32:
+                            open_h[rel].append(line)
+
+            # Pass 3 (plan hints): paths named in <repo_root>/docs/ and files in folders of open items.
+            if collect_hints:
+                doc_w, doc_o = _scan_docs_for_logit_runs(repo_root, run_keys)
+                oi_w, oi_o = _scan_open_item_files_for_logit_runs(real_wd, run_keys, open_item_data_dirs)
+                for rel in approved_runs:
+                    for wline in (*doc_w[rel], *oi_w[rel]):
+                        if wline not in warn_h[rel]:
+                            warn_h[rel].append(wline)
+                    for oline in (*doc_o[rel], *oi_o[rel]):
+                        if oline not in open_h[rel] and len(open_h[rel]) < 48:
+                            open_h[rel].append(oline)
+
+        db_hints_by_run = {rel: warn_h[rel] + open_h[rel] + other_h[rel] for rel in approved_runs}
         return {
-            'run_keys': run_keys, 'reasons_by_run': job_run_blocks, 'db_hints_by_run': db_hints_by_run,
+            'run_keys': run_keys, 'reasons_by_run': job_run_blocks,
+            'db_warn_hints_by_run': warn_h, 'db_open_hints_by_run': open_h, 'db_other_hints_by_run': other_h,
+            'db_hints_by_run': db_hints_by_run,
             'job_refs': job_refs, 'job_host_errors': job_host_errors, 'job_warnings': job_warnings,
         }
     finally:
@@ -16262,7 +16695,7 @@ def _scan_approved_run_local_state(
 ) -> dict:
     """Scan run ancestors + approved dir via O_DIRECTORY|O_NOFOLLOW for KEEP marker files, notes (hints), and age."""
     real_wd, parts = real(work_data_dir), tuple(approved_rel.split('/'))
-    markers, note_hints, seen_notes, files = {}, [], set(), []
+    markers, note_warn_hints, note_hints, manifest_iids, seen_notes, files = {}, [], [], set(), set(), []
     newest_ts, unreadable_err, open_err = 0.0, '', ''
 
     def _inspect_entry(dpath: Path, name: str, st_e: os.stat_result) -> None:
@@ -16270,17 +16703,29 @@ def _scan_approved_run_local_state(
         if low == '.keep' or low.startswith('keep'):
             markers.setdefault(dpath, []).append(f'keep_marker_file:{rel_e}')
         if stat.S_ISREG(st_e.st_mode) and not stat.S_ISLNK(st_e.st_mode) and rel_e not in seen_notes:
-            if low.endswith(('.txt', '.md')) or low == 'readme' or low.startswith('readme.'):
+            is_note = (
+                low.endswith(('.txt', '.md', '.log'))
+                or low in ('readme', 'notes', 'note')
+                or low.startswith(('readme.', 'notes.', 'note.'))
+            )
+            is_json = low.endswith('.json')
+            if is_note or is_json:
                 seen_notes.add(rel_e)
                 txt, status = _read_bounded_text(dpath / name, _LD_NOTE_MAX)
                 if status in ('ok', 'truncated') and txt and txt.strip():
-                    note_hints.append(f'note {rel_e}: "{_ld_snippet(txt)}"')
+                    if is_json and '"item_id"' in txt:
+                        manifest_iids.update(int(m.group(1)) for m in re.finditer(r'"item_id"\s*:\s*([1-9][0-9]{0,6})', txt))
+                    if wtxt := _ld_extract_priority_warning(txt):
+                        note_warn_hints.append(f'WARNING: note {rel_e}: "{wtxt}"')
+                    elif not (low == 'rows.json' and '"cuteafd.fidelity.rows/1"' in txt):
+                        note_hints.append(f'note {rel_e}: "{_ld_snippet(txt)}"')
                 elif status.startswith(('unreadable:', 'read_error:')):
                     note_hints.append(f'note {rel_e}: (unreadable: {status})')
 
     def _err_res(missing: bool, oerr: str, uerr: str) -> dict:
         return {'missing': missing, 'open_err': oerr, 'unreadable_err': uerr, 'markers': markers,
-                'note_hints': note_hints, 'files': [], 'newest_ts': 0.0 if missing else float('inf')}
+                'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
+                'files': [], 'newest_ts': 0.0 if missing else float('inf')}
 
     for depth_idx in range(len(_ld_run_root_parts(parts)), len(parts)):
         anc_parts = parts[:depth_idx]
@@ -16367,7 +16812,11 @@ def _scan_approved_run_local_state(
         for rem_fd, _, _ in stack:
             with contextlib.suppress(OSError):
                 os.close(rem_fd)
-    return {'missing': False, 'open_err': open_err, 'unreadable_err': unreadable_err, 'markers': markers, 'note_hints': note_hints, 'files': files, 'newest_ts': newest_ts}
+    return {
+        'missing': False, 'open_err': open_err, 'unreadable_err': unreadable_err, 'markers': markers,
+        'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
+        'files': files, 'newest_ts': newest_ts,
+    }
 
 
 def _check_keep_and_proc_pre_unlink(target_path: Path, stop_dir: Path, work_data_dir: Path, cache_root: Path) -> str | None:
@@ -16416,7 +16865,7 @@ def _build_logit_dump_context(
     *, work_data_dir: Path, root_dev: int, db_path: Path, approved_runs: list[str],
     repo_root: Path | None, coordinator_host: str, cache_root: Path, now_dt: dt.datetime,
     coordinator_pins: list[dict], docker_bin: str, require_docker: bool, extra_active_refs: list[dict],
-    collect_hints: bool = True, approval_item_id: int | None = None,
+    collect_hints: bool = True, collect_priority_warnings: bool = True, approval_item_id: int | None = None,
     ignore_job_ids: set[int] | frozenset[int] = frozenset(),
     ignore_ticket_seqs: set[int] | frozenset[int] = frozenset(),
     ignore_dir_paths: set[Path] | frozenset[Path] = frozenset(),
@@ -16440,9 +16889,11 @@ def _build_logit_dump_context(
         rel: _scan_approved_run_local_state(real_wd, root_dev, rel, ignore_dir_paths=ignore_dir_paths, ignore_ino_ctimes=ignore_ino_ctimes)
         for rel in approved_runs
     }
+    manifest_iids_by_run = {rel: set(run_local[rel].get('manifest_iids') or ()) for rel in approved_runs}
     evidence = load_logit_dump_evidence(
         db_path, approved_runs, real_wd, coordinator_host=coordinator_host, repo_root=repo_root,
-        collect_hints=collect_hints, approval_item_id=approval_item_id,
+        collect_hints=collect_hints, collect_priority_warnings=collect_priority_warnings,
+        approval_item_id=approval_item_id, extra_assoc_ids_by_run=manifest_iids_by_run,
         ignore_job_ids=ignore_job_ids, ignore_ticket_seqs=ignore_ticket_seqs,
     )
     symlinks, sym_errs = reuse_symlinks if reuse_symlinks is not None else _scan_work_data_symlinks(real_wd, approved_runs)
@@ -16518,6 +16969,11 @@ def logit_dump_reasons_to_keep(
             _add(f'evidence_pin:{pin.owner}')
             break
     for srel, target_p in ctx.symlinks:
+        link_path = real_wd / srel
+        # Internal symlinks whose link location AND target both stay strictly inside the same
+        # approved run folder (e.g. latest -> a) do not block deletion of that approved run.
+        if inside(link_path, approved_dir) and link_path != approved_dir and inside(target_p, approved_dir):
+            continue
         if target_p != real_wd and (inside(file_path, target_p) or target_p == file_path):
             _add(f'symlink_reference_in_work_data:{srel}')
             break
@@ -16662,9 +17118,6 @@ def _plan_work_data_logit_dumps(
 
     for approved_rel in sorted(approved_runs, key=lambda r: (-len(r.split('/')), r)):
         rstate, approved_parts = ctx.run_local.get(approved_rel) or {}, tuple(approved_rel.split('/'))
-        for h in (*(rstate.get('note_hints') or ()), *(ctx.evidence.get('db_hints_by_run') or {}).get(approved_rel, ())):
-            if h not in plan_hints[approved_rel]:
-                plan_hints[approved_rel].append(h)
         if not rstate.get('files') and rstate.get('unreadable_err'):
             kept.append(_ld_kept_entry(str(real_wd / approved_rel), f'work/data/{approved_rel}', [str(rstate['unreadable_err'])], kind='work_data_logit_dump_run', meta={'approved_run': approved_rel}))
             continue
@@ -16713,10 +17166,28 @@ def _plan_work_data_logit_dumps(
         candidates.append(entry)
 
     for rel in approved_runs:
+        rstate = ctx.run_local.get(rel) or {}
+        ordered: list[str] = []
+
+        def _add_h(h: str) -> None:
+            if h and h not in ordered:
+                ordered.append(h)
+
+        # 1. High-priority WARNING hints FIRST, in full, zero cap (notes + DB incl. approval_item + docs + open-item files).
+        for h in (*(rstate.get('note_warn_hints') or ()), *(ctx.evidence.get('db_warn_hints_by_run') or {}).get(rel, ())):
+            _add_h(h)
+        # 2. Notable path/folder names in run (hf, torch, bf16, ...).
         if notable_by_run[rel]:
-            plan_hints[rel].insert(0, f'notable path/folder names in run: {", ".join(sorted(notable_by_run[rel]))}')
+            _add_h(f'notable path/folder names in run: {", ".join(sorted(notable_by_run[rel]))}')
+        # 3. Open items, #<id> references, docs/ references, and open-item folder files.
+        for h in (ctx.evidence.get('db_open_hints_by_run') or {}).get(rel, ()):
+            _add_h(h)
+        # 4. Ordinary non-warning run notes, closed DB mentions, and external hardlinks.
+        for h in (*(rstate.get('note_hints') or ()), *(ctx.evidence.get('db_other_hints_by_run') or {}).get(rel, ())):
+            _add_h(h)
         if ext_hl.get(rel):
-            plan_hints[rel].append(f'{ext_hl[rel]} candidate file(s) have external hardlink(s) outside this plan (0 bytes freed on disk)')
+            _add_h(f'{ext_hl[rel]} candidate file(s) have external hardlink(s) outside this plan (0 bytes freed on disk)')
+        plan_hints[rel] = ordered
     kept.sort(key=lambda x: x.get('rel') or x.get('target') or '')
     return candidates, kept, recl_bytes, kept_bytes, warnings, plan_hints, non_dump_counts
 
@@ -16724,14 +17195,16 @@ def _plan_work_data_logit_dumps(
 def _apply_work_data_logit_dumps(
     *, work_data_dir: Path, root_dev: int, db_path: Path, approved_runs: list[str],
     approved_paths: list[str], approved_file_fingerprints: dict[str, dict], plan_in_sha256: str,
-    approved_by: str, approval_item: str, repo_root: Path | None, coordinator_host: str,
+    approved_by: str, approval_item: str, approval_item_id: int | None = None,
+    repo_root: Path | None, coordinator_host: str,
     cache_root: Path, now_dt: dt.datetime, cutoff: float, me_uid: int, coordinator_pins: list[dict],
     docker_bin: str, require_docker: bool, extra_active_refs: list[dict], actor: str, actor_source: str,
     run_id: str, host: str, write_host_audit,
     ignore_job_ids: set[int] | frozenset[int] = frozenset(),
     ignore_ticket_seqs: set[int] | frozenset[int] = frozenset(),
-) -> tuple[list[dict], list[dict], list[str], int, str]:
-    real_wd, removed, kept, errors, reclaimed_alloc = real(work_data_dir), [], [], [], 0
+) -> tuple[list[dict], list[dict], list[str], list[str], int, str]:
+    real_wd, removed, kept, errors, apply_warnings, reclaimed_alloc = real(work_data_dir), [], [], [], [], 0
+    seen_apply_warnings: set[str] = set()
     deleted_parent_dirs, updated_ino_state = set(), {}
     runs_desc = sorted(approved_runs, key=len, reverse=True)
     targets_by_run: dict[str, list[str]] = {rel: [] for rel in approved_runs}
@@ -16744,6 +17217,29 @@ def _apply_work_data_logit_dumps(
 
     initial_symlinks: tuple[list[tuple[str, Path]], list[str]] | None = None
 
+    def _surface_live_warnings(ctx_cur: _LogitDumpContext) -> str:
+        live_warns: list[str] = list(ctx_cur.evidence.get('job_warnings') or ())
+        for rel in approved_runs:
+            rstate = ctx_cur.run_local.get(rel) or {}
+            for wh in (*(rstate.get('note_warn_hints') or ()), *(ctx_cur.evidence.get('db_warn_hints_by_run') or {}).get(rel, ())):
+                tagged = wh if rel in wh else f'[{rel}] {wh}'
+                live_warns.append(tagged)
+        for w in live_warns:
+            if w in seen_apply_warnings:
+                continue
+            seen_apply_warnings.add(w)
+            apply_warnings.append(w)
+            try:
+                write_host_audit({
+                    'run_id': run_id, 'phase': 'logit_dumps', 'actor': actor, 'actor_source': actor_source,
+                    'approved_by': approved_by, 'approval_item': approval_item, 'host': host,
+                    'plan_sha256': plan_in_sha256, 'timestamp_utc': utc_stamp(),
+                    'event': 'gc.apply_warning', 'warning': w,
+                })
+            except OSError as err:
+                return f'failed writing durable logit_dump warning audit: {err}'
+        return ''
+
     def _refresh_ctx() -> _LogitDumpContext:
         nonlocal initial_symlinks
         real.cache_clear()
@@ -16751,7 +17247,8 @@ def _apply_work_data_logit_dumps(
             work_data_dir=real_wd, root_dev=root_dev, db_path=db_path, approved_runs=approved_runs,
             repo_root=repo_root, coordinator_host=coordinator_host, cache_root=cache_root, now_dt=now_dt,
             coordinator_pins=coordinator_pins, docker_bin=docker_bin, require_docker=require_docker,
-            extra_active_refs=extra_active_refs, collect_hints=False, ignore_job_ids=ignore_job_ids,
+            extra_active_refs=extra_active_refs, collect_hints=False, collect_priority_warnings=True,
+            approval_item_id=approval_item_id, ignore_job_ids=ignore_job_ids,
             ignore_ticket_seqs=ignore_ticket_seqs, ignore_dir_paths=deleted_parent_dirs,
             ignore_ino_ctimes=updated_ino_state, reuse_symlinks=initial_symlinks, fail_closed_unreadable_procs=True,
         )
@@ -16764,16 +17261,20 @@ def _apply_work_data_logit_dumps(
             continue
         try:
             ctx = _refresh_ctx()
-        except (LivenessError, PinError, OSError) as err:
-            return removed, kept, errors, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+        except (LivenessError, PinError, OSError, ValueError) as err:
+            return removed, kept, errors, apply_warnings, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+        if warn_err := _surface_live_warnings(ctx):
+            return removed, kept, errors, apply_warnings, reclaimed_alloc, warn_err
 
         run_root_dir = real_wd.joinpath(*_ld_run_root_parts(tuple(approved_rel.split('/'))))
-        for raw_tgt in run_targets:
-            if time.monotonic() - ctx.refreshed_mono >= LOGIT_DUMP_APPLY_REFRESH_SECS:
+        for idx, raw_tgt in enumerate(run_targets):
+            if idx > 0 and time.monotonic() - ctx.refreshed_mono >= LOGIT_DUMP_APPLY_REFRESH_SECS:
                 try:
                     ctx = _refresh_ctx()
-                except (LivenessError, PinError, OSError) as err:
-                    return removed, kept, errors, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+                except (LivenessError, PinError, OSError, ValueError) as err:
+                    return removed, kept, errors, apply_warnings, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+                if warn_err := _surface_live_warnings(ctx):
+                    return removed, kept, errors, apply_warnings, reclaimed_alloc, warn_err
             tgt_path, fp = Path(raw_tgt), approved_file_fingerprints.get(raw_tgt)
             try:
                 rel_to_wd = tgt_path.relative_to(real_wd)
@@ -16819,7 +17320,7 @@ def _apply_work_data_logit_dumps(
                         'nlink': cur_st.st_nlink, 'bytes': eff_b_if_removed,
                     })
                 except OSError as err:
-                    return removed, kept, errors, reclaimed_alloc, f'failed writing durable logit_dump intent audit: {err}'
+                    return removed, kept, errors, apply_warnings, reclaimed_alloc, f'failed writing durable logit_dump intent audit: {err}'
 
                 del_status, del_error = 'removed', ''
                 with _reverify_logit_dump_before_unlink(
@@ -16848,7 +17349,7 @@ def _apply_work_data_logit_dumps(
                 try:
                     write_host_audit(res_row)
                 except OSError as err:
-                    return removed, kept, errors, reclaimed_alloc, f'failed writing durable logit_dump result audit: {err}'
+                    return removed, kept, errors, apply_warnings, reclaimed_alloc, f'failed writing durable logit_dump result audit: {err}'
 
                 if del_status == 'removed':
                     deleted_parent_dirs.add(tgt_path.parent)
@@ -16861,7 +17362,7 @@ def _apply_work_data_logit_dumps(
             finally:
                 os.close(parent_fd)
 
-    return removed, kept, errors, reclaimed_alloc, ''
+    return removed, kept, errors, apply_warnings, reclaimed_alloc, ''
 
 def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map: dict[str, list[str]]) -> tuple[str, ...]:
     wip_inst = str(cand.meta.get('wip_instance') or '')
@@ -18006,7 +18507,7 @@ def run_host_agent(payload: dict) -> dict:
                 return _abort_result('logit_dumps_apply_requires_reviewed_plan')
             try:
                 approved_logit_runs = normalize_approved_logit_runs(payload.get('approved_logit_runs'))
-                approved_by, approval_item, _ = normalize_approval_provenance(payload.get('approved_by'), payload.get('approval_item'))
+                approved_by, approval_item, approval_item_id = normalize_approval_provenance(payload.get('approved_by'), payload.get('approval_item'))
             except ValueError as error:
                 return _abort_result(str(error))
             wd_dir = _resolve_work_data_dir_for_logit_dumps(cache_root, payload)
@@ -18017,12 +18518,13 @@ def run_host_agent(payload: dict) -> dict:
                 return _abort_result('peerswarm_db_path_required_for_logit_dumps')
             repo_root_p = Path(r).expanduser() if isinstance(r := payload.get('repo_root'), str) and r.strip() else None
             raw_fps = payload.get('approved_file_fingerprints') or {}
-            ld_rem, ld_kept, ld_errs, ld_alloc, ld_abort = _apply_work_data_logit_dumps(
+            ld_rem, ld_kept, ld_errs, ld_warns, ld_alloc, ld_abort = _apply_work_data_logit_dumps(
                 work_data_dir=wd_dir, root_dev=os.stat(wd_dir).st_dev, db_path=Path(raw_db).expanduser(),
                 approved_runs=approved_logit_runs, approved_paths=list(approved_paths),
                 approved_file_fingerprints=({str(k): dict(v) for k, v in raw_fps.items() if isinstance(v, dict)} if isinstance(raw_fps, dict) else {}),
                 plan_in_sha256=plan_in_sha256, approved_by=approved_by, approval_item=approval_item,
-                repo_root=repo_root_p, coordinator_host=str(payload.get('coordinator_host') or host),
+                approval_item_id=approval_item_id, repo_root=repo_root_p,
+                coordinator_host=str(payload.get('coordinator_host') or host),
                 cache_root=cache_root, now_dt=now_dt, cutoff=cutoff, me_uid=os.getuid(),
                 coordinator_pins=coordinator_pins, docker_bin=docker_bin, require_docker=require_docker,
                 extra_active_refs=active_refs, actor=actor, actor_source=actor_source,
@@ -18047,7 +18549,7 @@ def run_host_agent(payload: dict) -> dict:
                 'docker_present': docker_present, 'partial_procs': partial_procs,
                 'unreadable_user_procs': unknown_partial_procs, 'placement_current_targets': {}, 'frozen_usage': '',
                 'protected_serving_containers': protected_serving, 'approved_by': approved_by, 'approval_item': approval_item,
-                'warnings': [], 'remote_script_scan_failures': [], 'candidates': [], 'kept': _attach_reason_keys(kept_out),
+                'warnings': ld_warns, 'remote_script_scan_failures': [], 'candidates': [], 'kept': _attach_reason_keys(kept_out),
                 'removed': removed, 'errors': errors, 'host_audit_rows': host_audit_rows,
                 'totals': _ld_totals(reclaimable_paths=len(approved_paths), kept_paths=len(ld_kept), kept_bytes=sum(int(k.get('bytes', 0)) for k in kept_out), removed_paths=removed_paths, reclaimed_bytes_allocated=reclaimed_alloc, reclaimed_bytes_df=freed_df),
             }

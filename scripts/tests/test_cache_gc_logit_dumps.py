@@ -131,6 +131,8 @@ def _create_full_db(db_path: Path) -> sqlite3.Connection:
             status TEXT NOT NULL DEFAULT 'done',
             worktree_path TEXT
         );
+        INSERT OR IGNORE INTO items (id, title, body, status)
+        VALUES (1777, 'cache-gc logit-dumps cleanup', 'default approval item for tests', 'open');
     """)
     conn.commit()
     return conn
@@ -531,8 +533,9 @@ def test_text_mentions_notes_and_notable_folders_are_plan_hints_never_self_locks
     _write_old_file(env['work_data'] / '2026/12/24/glm54-1211/comment-published.txt', b'KEEP on cassowary\n')
     _write_old_file(run_dir / 'README.md', b'Only copy of the HF reference, please keep.\n')
 
-    # Approval item #1777 mentions the run + "KEEP" -> ignored completely!
-    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1777, 'GC', 'Approve delete glm54-1211/publish/v2/full (live DB/KEEP/job)', 'open')")
+    # Approval item #1777: ordinary mentions stay suppressed, while warning mentions (KEEP/only copy/...)
+    # MUST be surfaced FIRST in full so approval-item warnings are never hidden!
+    conn.execute("INSERT OR REPLACE INTO items (id, title, body, status) VALUES (1777, 'GC', 'Approve delete glm54-1211/publish/v2/full (live DB/KEEP/job)', 'open')")
     conn.execute("INSERT INTO item_comments (item_id, body) VALUES (1777, 'TJ approved glm54-1211/publish/v2/full')")
     conn.execute("INSERT INTO reviews (status, item_id, summary) VALUES ('pending', 1777, 'Reviewing glm54-1211/publish/v2/full')")
     conn.execute("INSERT INTO messages (subject, body, item_id, acked_at) VALUES ('Review #6305', 'glm54-1211/publish/v2/full KEEP', 1777, NULL)")
@@ -567,8 +570,10 @@ def test_text_mentions_notes_and_notable_folders_are_plan_hints_never_self_locks
     assert 'yes, keep' in hints
     for tok in ('bf16', 'gt', 'hf', 'pytorch', 'transformers'):
         assert tok in hints
-    # Approval item #1777 itself was suppressed from hints!
-    assert 'item #1777' not in hints and 'comment on #1777' not in hints
+    # Ordinary non-warning comments/reviews on approval item #1777 stay suppressed,
+    # while KEEP warnings on #1777 ARE surfaced FIRST as WARNING: hints!
+    assert 'comment on #1777' not in hints and 'review #1' not in hints
+    assert any(h.startswith('WARNING:') and '#1777' in h and '[approval_item]' in h for h in h['plan_hints'][run_rel])
     # Human output includes approval header, per-folder summary, untouched-files note, and hints (Nit #10).
     assert 'Approval: approved_by=agy | approval_item=1777' in out
     assert 'other files in approved runs' in out
@@ -1372,3 +1377,421 @@ def test_open_process_fd_protects_logit_dump_and_exercises_proc_busy_dict(tmp_pa
     finally:
         holder.terminate()
         holder.wait(timeout=5)
+
+
+# ------------------------- 11. Review #6315 R3 Regression Tests (1B / 2I / 5N) -------------------------
+
+
+def test_priority_warning_hints_printed_first_in_full_uncapped_including_approval_item(tmp_path, capsys):
+    """[BLOCKER] Warning hints (README/NOTES/json/log/DB/approval_item) printed FIRST, in FULL, with ZERO 15-line or 140-char cap."""
+    env = _make_env(tmp_path)
+    conn = env['conn']
+    run_rel = '2026/12/24/glm54-1211/publish/v2/full'
+    run_dir = env['work_data'] / run_rel
+    _write_rows_json(run_dir, ['a00.bin'])
+    _write_old_file(run_dir / 'a00.bin')
+
+    # 22 ordinary notes (exceeds 15-line non-warning cap).
+    for i in range(22):
+        _write_old_file(run_dir / f'ordinary_{i:02d}.txt', f'Routine benchmark note number {i} without warnings.\n'.encode())
+
+    # Long >350-char README warning in paragraph 3 + NOTES + meta.json + run.log warnings!
+    long_readme_warn = (
+        'CRITICAL NOTICE FOR OPERATORS: This directory holds the ONLY COPY of the HF reference logits '
+        'captured on the original upstream BF16 weights before the checkpoint mirror was retired from '
+        'local NVMe storage, and every downstream fidelity gate compares directly against these exact '
+        'tensors across all 72 windows — Do not delete under any circumstances without re-capturing!'
+    )
+    assert len(long_readme_warn) > 300
+    _write_old_file(
+        run_dir / 'README.md',
+        ('Paragraph 1: routine setup details.\n\n'
+         'Paragraph 2: hardware clock configuration.\n\n'
+         + long_readme_warn + '\n').encode(),
+    )
+    _write_old_file(run_dir / 'NOTES', b'These weights are the last copy from cluster A; still needed for parity.\n')
+    _write_old_file(run_dir / 'meta.json', json.dumps({'note': "Don't delete — only copy of baseline"}, ensure_ascii=False).encode())
+    _write_old_file(run_dir / 'run.log', b'line1 ok\nline2 WARNING: please keep this artifact for audit\n')
+
+    # Long >350-char KEEP mail + 16 extra warning messages (so total WARNING hints > 15!).
+    long_mail_warn = (
+        'Follow-up after verifying glm54-1211/publish/v2/full on raptor and cassowary across every '
+        'window: the regenerated export diverged on tail layers 40-53 because of the tokenizer change, '
+        'so please KEEP these logits, they are the only copy we have for regression bisection and '
+        'we cannot reconstruct them without re-running the 14-hour upstream HF teacher capture!'
+    )
+    assert len(long_mail_warn) > 300
+    conn.execute("INSERT INTO messages (subject, body, acked_at) VALUES ('glm54-1211', ?, NULL)", (long_mail_warn,))
+    for idx in range(16):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-26T00:00:00Z')",
+            (f'warn-{idx}', f'Reminder #{idx}: KEEP glm54-1211/publish/v2/full (do not delete, batch {idx})'),
+        )
+
+    # Open item "still evaluating" (must appear even with 22 ordinary notes!).
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1555, 'still evaluating glm54-1211', 'checking glm54-1211/publish/v2/full scores', 'open')")
+
+    # Approval item #1211 with BOTH a >350-char warning comment AND an ordinary non-warning comment!
+    long_approval_warn = (
+        'KEEP glm54-1211/hf: only HF reference we have for the entire GLM-5.4 release family; '
+        'even if someone cites item #1211 as the approval ticket for cleaning sibling staging files, '
+        'this specific warning sentence is longer than 300 characters and must never be dropped or '
+        'truncated by the approval_item filter or the 140-char snippet trimmer in plan output!'
+    )
+    assert len(long_approval_warn) > 300
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1211, 'GLM-5.4 tracking', 'done', 'done')")
+    conn.execute("INSERT INTO item_comments (item_id, body) VALUES (1211, ?)", (long_approval_warn,))
+    conn.execute("INSERT INTO item_comments (item_id, body) VALUES (1211, 'Routine approval note mentioning glm54-1211/publish/v2/full')")
+    conn.commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel], approved_by='tj', approval_item='1211')
+    out = capsys.readouterr().out
+    assert ec == 0
+    hlist = rep['hosts'][0]['plan_hints'][run_rel]
+    warn_hints = [x for x in hlist if x.startswith('WARNING:')]
+    other_hints = [x for x in hlist if not x.startswith('WARNING:')]
+
+    # All WARNING hints come strictly BEFORE all non-warning hints, and total WARNING hints > 15!
+    assert len(warn_hints) >= 20
+    assert hlist[:len(warn_hints)] == warn_hints
+    assert hlist[len(warn_hints):] == other_hints
+
+    # Every >300-char warning + NOTES/meta.json/run.log + all 16 extra warnings appear IN FULL in BOTH JSON and human output!
+    joined_json = '\n'.join(warn_hints)
+    for expected in (
+        long_readme_warn,
+        long_mail_warn,
+        long_approval_warn,
+        'last copy from cluster A; still needed for parity',
+        "Don't delete — only copy of baseline",
+        'please keep this artifact for audit',
+    ):
+        assert expected in joined_json, f'missing full warning in JSON: {expected[:60]}'
+        assert expected in out, f'missing full warning in human output: {expected[:60]}'
+    for idx in range(16):
+        needle = f'do not delete, batch {idx}'
+        assert needle in out, f'warning #{idx} was wrongly capped in human output!'
+
+    # Open item "still evaluating" is shown even with 22 ordinary notes, while non-warning notes beyond 15 are capped!
+    assert 'still evaluating glm54-1211' in out
+    assert 'more non-warning hints (see JSON plan)' in out
+    assert 'Routine approval note mentioning' not in out
+
+
+def test_restored_former_guards_docs_open_item_and_item_id_refs_as_plan_hints(tmp_path, capsys):
+    """[IMPORTANT #1] docs/ paths, associated open items, #<id>/item <id> refs, and open-item folder files all appear as plan hints."""
+    env = _make_env(tmp_path)
+    conn = env['conn']
+    run_rel = '2026/12/24/glm54-1211/publish/v2/full'
+    run_dir = env['work_data'] / run_rel
+    _write_rows_json(run_dir, ['a00.bin'])
+    f = _write_old_file(run_dir / 'a00.bin')
+    # Also test manifest item_id discovery from JSON.
+    _write_old_file(run_dir / 'manifest.json', json.dumps({'item_id': 1444, 'desc': 'fidelity export'}).encode())
+
+    # 1. Path named in <repo_root>/docs/
+    (env['repo'] / 'docs' / 'fidelity-guide.md').write_text(
+        f'# Fidelity\nSee `work/data/{run_rel}` for published windows.\n', encoding='utf-8',
+    )
+    # 2. Approved run associated with open items (#1211 from run name, #1444 from manifest.json).
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1211, 'GLM-5.4 rollout', 'tracking rollout', 'in_progress')")
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1444, 'Fidelity follow-up', 'verifying windows', 'open')")
+    # 3. Open items / comments / mail / asks referencing #<item_id> or "item <item_id>".
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1601, 'Compare logits', 'needs the logits of #1211 for diff', 'open')")
+    conn.execute("INSERT INTO item_comments (item_id, body) VALUES (1601, 'Cross-checking item 1211 baseline numbers')")
+    conn.execute("INSERT INTO messages (subject, body, acked_at) VALUES ('diff', 'Waiting on logits of #1211 before closing', NULL)")
+    conn.execute("INSERT INTO operator_asks (status, subject, body) VALUES ('open', 'Hold?', 'Still comparing against item #1444?')")
+    # 4. File inside an open item's work/data folder referencing the approved run.
+    open_dir_rel = '2026/12/30/open-compare-1601'
+    _write_old_file(env['work_data'] / open_dir_rel / 'inputs.json', json.dumps({'source': f'work/data/{run_rel}'}).encode())
+    conn.execute("INSERT INTO item_comments (item_id, body) VALUES (1601, ?)", (f'Outputs in work/data/{open_dir_rel}',))
+    conn.commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+    h = rep['hosts'][0]
+    # Hints only (must NOT self-lock!).
+    assert [c['target'] for c in h['candidates']] == [str(f)]
+    hints = '\n'.join(h['plan_hints'][run_rel])
+    assert 'doc docs/fidelity-guide.md:' in hints
+    assert 'associated open item #1211 (in_progress):' in hints
+    assert 'associated open item #1444 (open):' in hints
+    assert 'db item #1601 (open) (refs #1211): "Compare logits needs the logits of #1211 for diff"' in hints
+    assert 'db comment on #1601 (open) (refs #1211): "Cross-checking item 1211 baseline numbers"' in hints
+    assert 'db message (unacked) (refs #1211): "diff Waiting on logits of #1211 before closing"' in hints
+    assert 'db operator_ask (open) (refs #1444):' in hints
+    assert f'open-item file {open_dir_rel}/inputs.json:' in hints
+    assert 'doc docs/fidelity-guide.md:' in out
+    assert 'associated open item #1211' in out
+    assert 'needs the logits of #1211' in out
+
+
+@pytest.mark.parametrize('case,cmd_builder', [
+    ('env_var_run', lambda wd, jd: f'W={wd} RUN=foo bash -c \'cat "$W/$RUN/logits.bin"\''),
+    ('python_rglob', lambda wd, jd: f'python3 -c \'from pathlib import Path; list(Path("{wd}").rglob("*.bin"))\''),
+    ('find_work_data_slash', lambda wd, jd: f'R={wd.parent.parent}; find $R/work/data/ -name "*.bin"'),
+    ('dynamic_root_trunc', lambda wd, jd: f'cat {wd}/$DAY/$RUN/logits.bin'),
+    ('cd_work_data_glob', lambda wd, jd: f'cd {wd} && ls */*/logits.bin'),
+])
+def test_broad_work_data_running_job_refs_warn_without_locking_whole_host(tmp_path, capsys, case, cmd_builder):
+    """[IMPORTANT #2] Broad work/data running-job refs warn naming the job without silently dropping OR locking the whole host."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/clean-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    jd = env['repo'] / 'scripts'
+    jd.mkdir(parents=True, exist_ok=True)
+    cmd = cmd_builder(env['work_data'], jd)
+
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (601, ?, 'u601', 'local', ?, ?, 'running')",
+        (f'broad-{case}', str(jd), cmd),
+    )
+    env['conn'].commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+    h = rep['hosts'][0]
+    # Does NOT falsely lock the whole host!
+    assert [c['target'] for c in h['candidates']] == [str(f)]
+    # Emits a clear warning naming the job in both JSON and human plan output!
+    wtext = '\n'.join(h['warnings'])
+    assert f'broad_work_data_ref:active_job:#601(broad-{case})' in wtext
+    assert f'WARNING: broad_work_data_ref:active_job:#601(broad-{case})' in out
+
+
+def test_concrete_unrelated_job_does_not_emit_broad_warning_and_extless_importlib_handled(tmp_path):
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/clean-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    jd = env['repo'] / 'scripts'
+    jd.mkdir(parents=True, exist_ok=True)
+
+    # 1. Job touching a concrete unrelated subpath must NOT emit a broad warning!
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (610, 'concrete-other', 'u610', 'local', ?, ?, 'running')",
+        (str(jd), f'cat {env["work_data"]}/2026/12/28/other-run/logits.bin'),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    assert ec == 0 and rep['hosts'][0]['warnings'] == []
+    assert [c['target'] for c in rep['hosts'][0]['candidates']] == [str(f)]
+
+    # 2. Extensionless script inside allowed roots IS read (protects run if named), and importlib emits warning!
+    extless = jd / 'run_eval_noext'
+    extless.write_text(f'#!/bin/sh\ncat {env["work_data"]}/{run_rel}/logits.bin\n', encoding='utf-8')
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (611, 'extless-job', 'u611', 'local', ?, ?, 'running')",
+        (str(jd), f'bash {extless}'),
+    )
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (612, 'dyn-imp', 'u612', 'local', ?, ?, 'running')",
+        (str(jd), 'python3 -c "import importlib; importlib.import_module(\'foo\')"'),
+    )
+    env['conn'].commit()
+    ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec2 == 0 and rep2['hosts'][0]['candidates'] == []
+    assert any('active_job:#611(extless-job)' in r for r in rep2['hosts'][0]['kept'][0]['reasons'])
+    assert any('active_job:#612(dyn-imp)' in w and 'importlib' in w for w in rep2['hosts'][0]['warnings'])
+
+
+def test_approval_item_validated_against_peerswarm_db_items_table(tmp_path):
+    """[NIT #1] Reject non-ID approval items ('banana') AND non-existent item IDs ('#999999'); accept real items ('1777'/'#1777')."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/item-check-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+
+    for bad_syntax in ('banana', 'item-1777', '0', '#0', '-1777', '1777a'):
+        with pytest.raises(ValueError, match='positive PeerSwarm item ID'):
+            agent.normalize_approval_provenance('agy', bad_syntax)
+        with pytest.raises(mh.ConfigError, match='positive PeerSwarm item ID'):
+            _run_gc(env, approved_runs=[run_rel], approval_item=bad_syntax)
+
+    for missing_id in ('#999999', '999999'):
+        with pytest.raises(mh.ConfigError, match='does not exist in PeerSwarm DB items table'):
+            _run_gc(env, approved_runs=[run_rel], approval_item=missing_id)
+        cli_res = subprocess.run(
+            [sys.executable, str(_CLI_PATH), '--hosts', 'raptor', '--plan', '--class', 'logit-dumps',
+             '--approved-run', run_rel, '--approved-by', 'agy', '--approval-item', missing_id,
+             '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert cli_res.returncode == 2
+        assert 'does not exist in PeerSwarm DB items table' in (cli_res.stderr + cli_res.stdout)
+
+    # CLI also rejects 'banana'.
+    cli_banana = subprocess.run(
+        [sys.executable, str(_CLI_PATH), '--hosts', 'raptor', '--plan', '--class', 'logit-dumps',
+         '--approved-run', run_rel, '--approved-by', 'agy', '--approval-item', 'banana',
+         '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert cli_banana.returncode != 0
+    assert 'positive PeerSwarm item ID' in cli_banana.stderr
+
+    # Valid existing item succeeds with or without '#'.
+    for ok_id in ('1777', '#1777'):
+        ec, rep = _run_gc(env, approved_runs=[run_rel], approval_item=ok_id)
+        assert ec == 0 and rep['approval_item'] == ok_id
+
+
+def test_apply_surfaces_newly_arrived_keep_warnings_and_unread_job_warnings(tmp_path, capsys):
+    """[NIT #2] Newly arrived KEEP/only-copy mail and unread running-job script during --apply are printed and audited."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/late-warn-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    plan_file = tmp_path / 'plan_late_warn.json'
+
+    ec_p, rep_p = _run_gc(env, approved_runs=[run_rel], plan_out=plan_file)
+    assert ec_p == 0 and rep_p['hosts'][0]['warnings'] == []
+
+    # After plan, BEFORE apply: a KEEP/only-copy mail arrives AND a job with an unread script starts!
+    late_mail = f'URGENT: please KEEP {run_rel}, it is the ONLY COPY and do not delete!'
+    env['conn'].execute("INSERT INTO messages (subject, body, acked_at) VALUES ('late keep', ?, NULL)", (late_mail,))
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (701, 'late-unread', 'u701', 'local', ?, ?, 'running')",
+        (str(tmp_path), f'bash {tmp_path}/vanished_late.sh'),
+    )
+    env['conn'].commit()
+
+    capsys.readouterr()
+    ec_a, rep_a = _run_gc(env, approved_runs=[run_rel], apply=True, plan_in=plan_file)
+    out_a = capsys.readouterr().out
+    assert ec_a == 0
+    apply_warns = '\n'.join(rep_a['hosts'][0]['warnings'])
+    assert late_mail in apply_warns
+    assert 'unread_running_job_script:active_job:#701(late-unread)' in apply_warns
+    assert late_mail in out_a
+    assert 'unread_running_job_script:active_job:#701(late-unread)' in out_a
+
+    # Also persisted in durable fsynced audit log!
+    audit_rows = [json.loads(ln) for ln in (env['caches'] / agent.AUDIT_LOG_FILE).read_text(encoding='utf-8').splitlines()]
+    warn_rows = [r for r in audit_rows if r.get('event') == 'gc.apply_warning']
+    assert any(late_mail in str(r.get('warning') or '') for r in warn_rows)
+    assert any('active_job:#701(late-unread)' in str(r.get('warning') or '') for r in warn_rows)
+
+
+def test_below_default_ttl_prints_notice_beside_totals_summary(tmp_path, capsys):
+    """[NIT #3] When --older-than-hours < 72, print '(below the default of 72 h)' right beside totals lines."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/ttl-display-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+
+    capsys.readouterr()
+    ec_24, _ = _run_gc(env, approved_runs=[run_rel], older_than_hours=24.0)
+    out_24 = capsys.readouterr().out
+    assert ec_24 == 0
+    recl_lines = [ln for ln in out_24.splitlines() if ln.strip().startswith('reclaimable:')]
+    tot_lines = [ln for ln in out_24.splitlines() if ln.startswith('hosts_ok=')]
+    assert recl_lines and '(below the default of 72 h)' in recl_lines[0]
+    assert tot_lines and '(below the default of 72 h)' in tot_lines[0]
+
+    capsys.readouterr()
+    ec_72, _ = _run_gc(env, approved_runs=[run_rel], older_than_hours=72.0)
+    out_72 = capsys.readouterr().out
+    assert ec_72 == 0
+    assert '(below the default of 72 h)' not in out_72
+
+
+def test_internal_run_symlink_allowed_while_external_symlink_hard_blocks(tmp_path):
+    """[NIT #4] Internal symlink (latest -> a inside approved run) does not block; external symlinks hard-block."""
+    env = _make_env(tmp_path)
+    run_internal = '2026/12/29/run-internal'
+    f_int = _write_old_file(env['work_data'] / run_internal / 'a/logits.bin')
+    internal_link = env['work_data'] / run_internal / 'latest'
+    os.symlink('a', internal_link)
+
+    run_ext = '2026/12/29/run-external'
+    f_ext = _write_old_file(env['work_data'] / run_ext / 'a/logits.bin')
+    ext_dir = env['work_data'] / '2026/12/29/other-dir'
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    os.symlink(env['work_data'] / run_ext / 'a', ext_dir / 'outside_link')
+
+    run_sub = '2026/12/29/run-parent/sub'
+    f_sub = _write_old_file(env['work_data'] / run_sub / 'logits.bin')
+    # Symlink in parent outside approved subdir MUST still hard-block!
+    os.symlink('sub', env['work_data'] / '2026/12/29/run-parent/parent_link')
+
+    plan_file = tmp_path / 'sym_plan.json'
+    ec_p, rep_p = _run_gc(env, approved_runs=[run_internal, run_ext, run_sub], plan_out=plan_file)
+    assert ec_p == 0
+    h = rep_p['hosts'][0]
+    assert [c['target'] for c in h['candidates']] == [str(f_int)]
+    kept_map = {k['target']: k['reasons'] for k in h['kept']}
+    assert any('symlink_reference_in_work_data:2026/12/29/other-dir/outside_link' in r for r in kept_map[str(f_ext)])
+    assert any('symlink_reference_in_work_data:2026/12/29/run-parent/parent_link' in r for r in kept_map[str(f_sub)])
+
+    # Apply deletes run-internal/a/logits.bin cleanly while leaving the internal symlink itself untouched!
+    ec_a, rep_a = _run_gc(env, approved_runs=[run_internal, run_ext, run_sub], apply=True, plan_in=plan_file)
+    assert ec_a == 0
+    assert not f_int.exists() and internal_link.is_symlink()
+    assert f_ext.exists() and f_sub.exists()
+
+
+def test_refresh_clock_measures_from_refresh_start_not_end(tmp_path, monkeypatch):
+    """[NIT #5] 15s mid-apply refresh clock MUST measure from refresh START (refresh_started), not refresh END."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/refresh-clock-run'
+    _write_rows_json(env['work_data'] / run_rel / 'rows', ['a00.bin', 'a01.bin'])
+    f0 = _write_old_file(env['work_data'] / run_rel / 'rows/a00.bin')
+    f1 = _write_old_file(env['work_data'] / run_rel / 'rows/a01.bin')
+    plan_file = tmp_path / 'clock_plan.json'
+    assert _run_gc(env, approved_runs=[run_rel], plan_out=plan_file)[0] == 0
+
+    fake_now = [100.0]
+    monkeypatch.setattr(agent.time, 'monotonic', lambda: fake_now[0])
+
+    # 1. Direct check: a 10s refresh records refreshed_mono == 100.0 (start), NOT 110.0 (end)!
+    real_load = agent.load_logit_dump_evidence
+
+    def _slow_load(*args, **kwargs):
+        res = real_load(*args, **kwargs)
+        fake_now[0] += 10.0
+        return res
+
+    monkeypatch.setattr(agent, 'load_logit_dump_evidence', _slow_load)
+    ctx_direct = agent._build_logit_dump_context(
+        work_data_dir=env['work_data'], root_dev=os.stat(env['work_data']).st_dev,
+        db_path=env['db'], approved_runs=[run_rel], repo_root=env['repo'],
+        coordinator_host='raptor', cache_root=env['caches'], now_dt=env['now_dt'],
+        coordinator_pins=[], docker_bin=env['docker_bin'], require_docker=True, extra_active_refs=[],
+    )
+    assert ctx_direct.refreshed_mono == 100.0
+    assert fake_now[0] == 110.0
+
+    # 2. End-to-end apply with real 15.0s threshold:
+    #    refresh #1 starts at t=200.0, takes 10.0s -> ends at t=210.0.
+    #    file 1 unlink takes 6.0s -> t=216.0 AND drops KEEP marker.
+    #    Start-based clock: 216.0 - 200.0 = 16.0s >= 15.0s -> triggers refresh #2 -> catches KEEP -> f1 preserved!
+    #    End-based clock would compute 216.0 - 210.0 = 6.0s < 15.0s -> WOULD MISS refresh #2!
+    fake_now[0] = 200.0
+    refresh_calls: list[float] = []
+    real_build = agent._build_logit_dump_context
+
+    def _counted_build(*args, **kwargs):
+        ctx = real_build(*args, **kwargs)
+        refresh_calls.append(ctx.refreshed_mono)
+        return ctx
+
+    real_unlink = os.unlink
+
+    def _slow_unlink_and_keep(path, *, dir_fd=None):
+        real_unlink(path, dir_fd=dir_fd)
+        fake_now[0] += 6.0
+        if str(path) == 'a00.bin':
+            (env['work_data'] / run_rel / 'KEEP').write_text('hold!\n', encoding='utf-8')
+
+    monkeypatch.setattr(agent, '_build_logit_dump_context', _counted_build)
+    monkeypatch.setattr(os, 'unlink', _slow_unlink_and_keep)
+
+    ec_a, rep_a = _run_gc(env, approved_runs=[run_rel], apply=True, plan_in=plan_file)
+    assert ec_a == 0
+    assert len(refresh_calls) == 2, f'expected 2 refreshes (start-based 15s clock), got {refresh_calls}'
+    assert refresh_calls[0] == 200.0 and refresh_calls[1] == 216.0
+    assert not f0.exists() and f1.exists()
+    assert any('keep_marker_file' in r for k in rep_a['hosts'][0]['kept'] for r in k['reasons'])
