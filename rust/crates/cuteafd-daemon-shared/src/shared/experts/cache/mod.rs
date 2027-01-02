@@ -1886,7 +1886,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 self.telemetry.swap_hits_lost += value.hits_lost;
                 if let Some(trace) = self.trace {
                     trace.write(serde_json::json!({"type": "value", "layer": value.layer_id, "promote": value.promote_expert,
-                        "evict": value.evict_expert, "committed_ns": value.committed_ns.0, "gained": value.hits_gained, "lost": value.hits_lost}));
+                        "evict": value.evict_expert, "committed_served_ns": value.committed_ns.0, "gained": value.hits_gained, "lost": value.hits_lost}));
                 }
             }
             self.policy
