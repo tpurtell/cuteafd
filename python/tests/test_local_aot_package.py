@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -749,7 +750,27 @@ def test_installed_expert_plan():
         env = dict(os.environ, CUTEAFD_KERNEL_CACHE_DIR=tmp, CUTEAFD_AOT_OFFLINE="0",
                    PYTHON=sys.executable, CUTEAFD_EXPORT_JOBS="1")
         offline = dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")
-        reference = json.loads(subprocess.check_output(command, env=env))
+        def plan(mode):
+            report = json.loads(subprocess.check_output(command, env=mode))
+            # Container MemAvailable changes across launches. Verify each dependent
+            # value against its live sample before comparing every placement decision.
+            host = report["host_ledger"]
+            available = host.pop("available_bytes")
+            required = host["host_budget_bytes"] + host["deferred_bytes"] + host["reserve_bytes"]
+            assert host["shortfall_bytes"] == 0
+            assert host.pop("headroom_bytes") == min(available - required,
+                                                     host["total_bytes"] - required - host["resident_bytes"])
+            placement = report["host_cache_placement"]
+            reason = placement["reason"]
+            match = re.search(r"[(](\d+) B headroom after (\d+) B fixed owners[)]", reason)
+            assert match and int(match[1]) + int(match[2]) == available, reason
+            print("host fit", available, reason)
+            placement["reason"] = reason.replace(match[1] + " B headroom", "<live> B headroom")
+            layout = report["memory_layout"]
+            layout["notes"] = [note.replace(reason, placement["reason"]) for note in layout["notes"]]
+            return report
+
+        reference = plan(env)
         packages = []
         for family, script, output, options in [
             ("exl3", "package_exl3_aot.py", "exl3.metadata.json",
@@ -769,7 +790,7 @@ def test_installed_expert_plan():
         missing = subprocess.run(command, env=offline, capture_output=True, text=True)
         assert missing.returncode and "offline EXL3 package miss" in missing.stderr, missing.stderr
         for mode in (env, offline):
-            actual = json.loads(subprocess.check_output(command, env=mode))
+            actual = plan(mode)
             assert actual == reference
             assert not list(root.glob("plan-*"))
         pins = list((root / "pins").glob("plan-*.pin"))
