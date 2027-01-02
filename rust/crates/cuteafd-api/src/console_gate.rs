@@ -3,7 +3,7 @@
 use crate::openai::auth::constant_time_eq;
 use axum::{
     extract::{Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -245,6 +245,22 @@ pub async fn require_console(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+/// Mutations need proof they come from the page itself, not a cross-site form:
+/// `Sec-Fetch-Site: same-origin`, an `Origin` matching `Host`, or the page's header.
+pub async fn same_origin(request: Request, next: Next) -> Response {
+    let h = request.headers();
+    let mutating = !matches!(*request.method(), Method::GET | Method::HEAD);
+    let same = h.get("sec-fetch-site").is_some_and(|v| v == "same-origin")
+        || h.get("x-cuteafd-console").is_some_and(|v| v == "1")
+        || match (h.get("origin").and_then(|v| v.to_str().ok()), h.get("host").and_then(|v| v.to_str().ok())) {
+            (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, o)| o == host),
+            _ => false,
+        };
+    if mutating && !same {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":{"type":"cross_origin","message":"console changes must come from the console page"}}))).into_response();
+    }
+    next.run(request).await
 }
 #[cfg(test)]
 mod tests {

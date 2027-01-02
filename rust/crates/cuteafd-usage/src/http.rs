@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cuteafd_api::console_gate::{require_console, ConsoleGate};
+use cuteafd_api::console_gate::{require_console, same_origin, ConsoleGate};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -77,23 +77,6 @@ pub fn mount_with_live(router: Router, store: Arc<Store>, gate: ConsoleGate, liv
         .layer(axum::middleware::from_fn_with_state(gate, require_console));
     router.merge(routes).route("/usage", get(page))
 }
-/// Mutations need proof they come from the page itself, not a cross-site form:
-/// `Sec-Fetch-Site: same-origin`, an `Origin` matching `Host`, or the page's header.
-async fn same_origin(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let h = request.headers();
-    let mutating = !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
-    let same = h.get("sec-fetch-site").is_some_and(|v| v == "same-origin")
-        || h.get("x-cuteafd-console").is_some_and(|v| v == "1")
-        || match (h.get("origin").and_then(|v| v.to_str().ok()), h.get("host").and_then(|v| v.to_str().ok())) {
-            (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, o)| o == host),
-            _ => false,
-        };
-    if mutating && !same {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":{"type":"cross_origin","message":"console changes must come from the console page"}}))).into_response();
-    }
-    next.run(request).await
-}
-
 fn error(e: Error) -> Response {
     let status = if matches!(e, Error::Settings(_)) {
         StatusCode::BAD_REQUEST
