@@ -578,9 +578,7 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     status, refused = ('--root', str(live), '--json', 'resource', 'status'), (privacy.PEERSWARM_REFUSED_EXIT, False)
     assert start('--version') == (0, True)
     for state in (private / 'state', private / 'new/state'):
-        for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
-                        ('resource', 'pool-mode', 'enable'),
-                        ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
+        for command in (status, ('resource', 'pick', '--pool', 'p'), ('resource', 'pool-mode', 'enable')):
             assert start(*command, state=state) == (0, True), 'an allowed command was refused'
     for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
                   private / 'link/new', private / 'file', f'{private}/../outside', f'{private}-other'):
@@ -601,9 +599,9 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     assert _snapshot(live) == before, 'the fake live root changed'
 
 
-def test_the_peerswarm_guard_confines_resource_drop(tmp_path):
-    """`resource drop` (with or without `--container`) is allowed only when docker resolves strictly
-    inside PRIVATE (never host/outside docker) and ssh (if on PATH) does as well; exec/hold --container stay refused."""
+def test_the_peerswarm_guard_confines_commands_that_give_up_a_lock(tmp_path):
+    """`resource exec`, `hold` and `drop` are allowed only when docker resolves strictly inside
+    PRIVATE (never host/outside docker) and ssh (if on PATH) does as well. Only drop may have --container."""
     private, live, outside = tmp_path / 'private', tmp_path / 'live', tmp_path / 'outside'
     sibling = tmp_path / 'private-other'
     for folder in (private / 'state', private / 'stub-bin', private / 'only-docker', private / 'bad-bin',
@@ -638,8 +636,14 @@ def test_the_peerswarm_guard_confines_resource_drop(tmp_path):
         done = subprocess.run([str(guard), *args], env=env, cwd=live, capture_output=True)
         return done.returncode, bool((tmp_path / 'started').read_text())
 
-    for option in ((), ('--container', 'foo'), ('--container=foo',)):
-        drop_cmd = ('--root', str(live), 'resource', 'drop', '1', '--locks', 'moa', *option, '--json')
+    root, locks = ('--root', str(live)), ('--locks', 'moa')
+    for command in (
+        # Everything after exec's `--` belongs to the started command.
+        (*root, 'resource', 'exec', *locks, '--', 'tool', 'resource', 'status', '--container', 'foo'),
+        (*root, 'resource', 'hold', *locks),
+        *((*root, 'resource', 'drop', '1', *locks, *option, '--json')
+          for option in ((), ('--container', 'foo'), ('--container=foo',))),
+    ):
         # Unconfined docker (unset PATH, host PATH, outside/sibling dir, empty PATH/dir, escaping symlink, non-exec) -> refused.
         for bad_path in (
             None,
@@ -651,30 +655,30 @@ def test_the_peerswarm_guard_confines_resource_drop(tmp_path):
             str(private / 'bad-bin'),
             f"{private / 'nonexec'}:{outside}",
         ):
-            assert start(*drop_cmd, path=bad_path) == refused, f'unconfined docker allowed on PATH={bad_path!r}'
-        # Private docker with unconfined ssh on PATH -> refused (remote drop runs ssh!).
+            assert start(*command, path=bad_path) == refused, f'{command}: unconfined docker on PATH={bad_path!r}'
+        # Private docker with unconfined ssh on PATH -> refused (a remote lock is checked over ssh!).
         for bad_ssh_path in (
             f"{private / 'only-docker'}:{outside}",
             f"{private / 'only-docker'}:{sibling}",
             f"{private / 'only-docker'}:{private / 'bad-bin'}",
         ):
-            assert start(*drop_cmd, path=bad_ssh_path) == refused, f'unconfined ssh allowed on PATH={bad_ssh_path!r}'
+            assert start(*command, path=bad_ssh_path) == refused, f'{command}: unconfined ssh on PATH={bad_ssh_path!r}'
         # Private docker with no ssh on PATH, or private docker + private ssh ahead of outside/host PATH -> allowed.
         for good_path in (
             str(private / 'only-docker'),
             str(private / 'stub-bin'),
             f"{private / 'stub-bin'}:{outside}:{os.environ['PATH']}",
         ):
-            assert start(*drop_cmd, path=good_path) == (0, True), f'confined drop refused on PATH={good_path!r}'
+            assert start(*command, path=good_path) == (0, True), f'{command} refused on PATH={good_path!r}'
         # Even with confined stubs, missing/unsafe PEERSWARM_STATE_DIR is refused.
         for bad_state in (None, '', outside, private / 'link'):
-            assert start(*drop_cmd, path=str(private / 'stub-bin'), state=bad_state) == refused
-        # exec and hold --container remain refused even when both docker and ssh are private stubs.
-        if option:
-            assert start('resource', 'exec', '--locks', 'x', *option, '--', 'true',
-                         path=str(private / 'stub-bin')) == refused
-            assert start('resource', 'hold', '--locks', 'x', *option,
-                         path=str(private / 'stub-bin')) == refused
+            assert start(*command, path=str(private / 'stub-bin'), state=bad_state) == refused
+    # exec and hold --container remain refused even when both docker and ssh are private stubs.
+    for option in (('--container', 'foo'), ('--container=foo',)):
+        for command in (('exec', *locks, *option, '--', 'true'), ('hold', *locks, *option)):
+            assert start('resource', *command, path=str(private / 'stub-bin')) == refused, f'{command} was started'
+    # status gives up no lock, whatever words follow.
+    assert start('resource', 'status', '--', 'exec', 'hold', 'drop', path=os.environ['PATH']) == (0, True)
 
     # Trailing `-- --container` on drop is still checked and refused when docker is unconfined.
     assert start('resource', 'drop', '1', '--locks', 'moa', '--', '--container', 'foo',
