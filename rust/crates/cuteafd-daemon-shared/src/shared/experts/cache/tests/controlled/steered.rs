@@ -586,7 +586,7 @@ fn a_map_with_pools_and_fixed_experts_becomes_the_same_goal_elsewhere() -> Resul
 }
 
 /// As a family serves it, in a process of its own: the profile of `ApiPolicy::serve` finds the map from its first [`Boundary`] on, and an
-/// idle server answers because the request rings. A loop that ticks the driver without boundaries, as V4.1's does, lends nothing.
+/// idle server answers because the request rings. A loop that ticks the driver without boundaries lends nothing.
 #[test]
 fn a_served_map_is_found_and_an_idle_server_takes_requests() -> Result<()> {
     const CHILD: &str = "CUTEAFD_STEERED_CHILD";

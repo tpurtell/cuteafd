@@ -2166,8 +2166,7 @@ have to be equal. Any other map is refused with the reason (409), and nothing ch
 wait up to 2 seconds for the end of a step, then they answer `busy` (503); so does any goal while four such requests wait. Ask
 again then. The 2 seconds limit this wait, not the whole answer, which can take longer on a server busy with other requests.
 
-A server without online paging says so: `static`, `off`, families without it, and DeepSeek V4.1, whose own scheduler does not
-take these requests yet.
+A server without online paging says so: `static`, `off`, and families without it or whose scheduler takes no such requests.
 
 ```bash
 # On each server: run.sh prints its unlock link, which sets the cookie.
