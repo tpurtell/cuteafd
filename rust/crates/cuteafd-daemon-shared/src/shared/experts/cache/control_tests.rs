@@ -3,6 +3,7 @@ use crate::shared::experts::cache::policy::ExpertCodePair;
 use sha2::{Digest, Sha256};
 use std::sync::Barrier;
 use std::thread;
+use std::time::Instant;
 
 fn set_of(items: &[usize]) -> BTreeSet<usize> {
     items.iter().copied().collect()
@@ -178,6 +179,33 @@ fn lifecycle_run_hold_locking_locked_run_and_settled_epoch() {
     assert_eq!(out.status.reported_mode, ReportedMode::Run);
     assert_eq!(out.status.settled_epoch, None);
     assert_gates(&ctrl, true, true, true, true, true, false);
+}
+
+/// Requests nobody waits for any more cost one copy together, and one made during a copy waits for the next.
+#[test]
+fn a_view_answers_those_who_asked_before_its_copy() {
+    let residents = base_residents();
+    let mut ctrl = Controller::new(two_layer_multi_pool_layout(), 1);
+    let view = |epoch| View { epoch, map: Goal::from_resident_maps(residents.clone()), to_come: residents.clone(),
+        policy: AdaptivePerLayerPolicy::new(Default::default(), &[], Default::default()).unwrap() };
+    let handle = ctrl.handle();
+    for _ in 0..10 { assert!(handle.view(Duration::ZERO).is_none()); }
+    let first = ctrl.apply_boundary(snap(1, false, 0, 0, &residents)).unwrap().view_wanted.unwrap();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| handle.view(Duration::from_secs(60)).unwrap().epoch);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let second = loop {
+            let wanted = ctrl.apply_boundary(snap(1, false, 0, 0, &residents)).unwrap().view_wanted.unwrap();
+            if wanted != first { break wanted; }
+            assert!(Instant::now() < deadline, "the reader doesn't ask");
+            std::thread::yield_now();
+        };
+        ctrl.show(first, view(1));
+        std::thread::sleep(Duration::from_millis(20));
+        ctrl.show(second, view(2));
+        assert_eq!(reader.join().unwrap(), 2);
+    });
+    assert_eq!(ctrl.apply_boundary(snap(1, false, 0, 0, &residents)).unwrap().view_wanted, None);
 }
 
 #[test]

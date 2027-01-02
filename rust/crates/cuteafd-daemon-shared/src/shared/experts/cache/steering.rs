@@ -8,6 +8,7 @@ use super::{
     save_use::SaveNow,
 };
 use cuteafd_api::openai::{ExpertPaging, PagingRefused as Refused};
+use cuteafd_loader_placement::plan::checkpoint::{index_path, index_totals, model_name};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -31,21 +32,31 @@ pub(super) struct Steering {
 /// its map never gets here.
 pub(super) static SERVED: OnceLock<Steering> = OnceLock::new();
 
-/// The paged part of a package. Maps are exchanged only between servers with the same.
+/// The paged part of a package, by facts that it already states. Maps are exchanged only between servers with the same. Two packages
+/// that agree in all of it and still differ give each other a less useful set of experts on the card, never other results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Package {
+    /// The name of the folder if it is no download. Its path can be another one on every host.
     id: String,
-    /// `null` for a folder that is no download.
     revision: Option<String>,
+    /// What tells packages apart that have no revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<Index>,
     /// Those that are paged.
     layers: usize,
     experts: usize,
 }
 
+/// The totals of the safetensors index, 0 without one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index { tensors: usize, bytes: u64 }
+
 impl std::fmt::Display for Package {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} at revision {} with {} paged layers of {} experts", self.id, self.revision.as_deref().unwrap_or("(none)"), self.layers, self.experts)
+        write!(f, "{} at revision {} with {} paged layers of {} experts", self.id, self.revision.as_deref().unwrap_or("(none)"), self.layers, self.experts)?;
+        self.index.map_or(Ok(()), |Index { tensors, bytes }| write!(f, " in {tensors} tensors of {bytes} B"))
     }
 }
 
@@ -134,6 +145,7 @@ enum Source {
 pub(crate) struct Paging {
     id: String,
     revision: Option<String>,
+    index: Option<Index>,
     served: &'static OnceLock<Steering>,
     wait: Duration,
 }
@@ -142,17 +154,26 @@ impl Paging {
     pub fn of(snapshot: &Path) -> Self { Self::with(snapshot, &SERVED, WAIT) }
 
     pub(super) fn with(snapshot: &Path, served: &'static OnceLock<Steering>, wait: Duration) -> Self {
-        let revision = snapshot.ancestors().zip(snapshot.ancestors().skip(1))
-            .find(|(_, parent)| parent.file_name().is_some_and(|name| name == "snapshots"))
-            .and_then(|(revision, _)| Some(revision.file_name()?.to_str()?.to_owned()));
-        Self { id: cuteafd_loader_placement::plan::checkpoint::model_name(snapshot), revision, served, wait }
+        let (name, folder) = (model_name(snapshot), snapshot.file_name().map(|name| name.to_string_lossy().into_owned()));
+        // A folder that is no download is named by its path.
+        let (id, revision) = match folder {
+            Some(folder) if name == snapshot.display().to_string() => (folder, None),
+            _ => (name, snapshot.ancestors().zip(snapshot.ancestors().skip(1))
+                .find(|(_, parent)| parent.file_name().is_some_and(|name| name == "snapshots"))
+                .and_then(|(revision, _)| Some(revision.file_name()?.to_str()?.to_owned()))),
+        };
+        let index = revision.is_none().then(|| {
+            let (tensors, bytes) = index_path(snapshot).map(|index| index_totals(&index)).unwrap_or_default();
+            Index { tensors, bytes }
+        });
+        Self { id, revision, index, served, wait }
     }
 
     fn steering(&self) -> Result<&'static Steering, Refused> { self.served.get().ok_or(Refused::Off) }
 
     fn package(&self, layout: &GoalLayout) -> Package {
         let experts = layout.layers().values().map(|layer| layer.total_experts).max().unwrap_or(0);
-        Package { id: self.id.clone(), revision: self.revision.clone(), layers: layout.layers().len(), experts }
+        Package { id: self.id.clone(), revision: self.revision.clone(), index: self.index, layers: layout.layers().len(), experts }
     }
 
     fn view(&self, controller: &ControllerHandle) -> Result<Arc<View>, Refused> { controller.view(self.wait).ok_or(Refused::Busy) }

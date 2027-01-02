@@ -246,17 +246,20 @@ pub async fn require_console(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
-/// Mutations need proof they come from the page itself, not a cross-site form:
-/// `Sec-Fetch-Site: same-origin`, an `Origin` matching `Host`, or the page's header.
+/// Mutations need proof they come from the page itself, not from another site. `Sec-Fetch-Site` decides alone where the browser
+/// sends it, which is on https and localhost. Without it an `Origin` matching `Host` or the page's header counts. The scheme of
+/// `Origin` isn't compared: behind a proxy the server doesn't know its own, and an https page can't call plain http anyway.
 pub async fn same_origin(request: Request, next: Next) -> Response {
     let h = request.headers();
     let mutating = !matches!(*request.method(), Method::GET | Method::HEAD);
-    let same = h.get("sec-fetch-site").is_some_and(|v| v == "same-origin")
-        || h.get("x-cuteafd-console").is_some_and(|v| v == "1")
-        || match (h.get("origin").and_then(|v| v.to_str().ok()), h.get("host").and_then(|v| v.to_str().ok())) {
-            (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, o)| o == host),
-            _ => false,
-        };
+    let same = match h.get("sec-fetch-site") {
+        Some(site) => site == "same-origin",
+        None => h.get("x-cuteafd-console").is_some_and(|v| v == "1")
+            || match (h.get("origin").and_then(|v| v.to_str().ok()), h.get("host").and_then(|v| v.to_str().ok())) {
+                (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, o)| o == host),
+                _ => false,
+            },
+    };
     if mutating && !same {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":{"type":"cross_origin","message":"console changes must come from the console page"}}))).into_response();
     }
@@ -283,6 +286,22 @@ mod tests {
                     require_console,
                 )),
         )
+    }
+    #[tokio::test]
+    async fn the_browsers_word_on_the_site_goes_before_every_other_proof() {
+        let app = Router::new().route("/", axum::routing::put(|| async {})).layer(axum::middleware::from_fn(same_origin));
+        let (origin, page) = (("origin", "http://box:8000"), ("x-cuteafd-console", "1"));
+        for (headers, passes) in [
+            (&[("sec-fetch-site", "same-origin")][..], true), (&[("sec-fetch-site", "same-origin"), page], true),
+            (&[("sec-fetch-site", "cross-site"), origin], false), (&[("sec-fetch-site", "cross-site"), page], false),
+            (&[("sec-fetch-site", "same-site"), origin, page], false), (&[("sec-fetch-site", "none"), page], false),
+            (&[origin], true), (&[page], true), (&[("origin", "http://evil.example"), page], true), (&[("origin", "http://evil.example")], false), (&[], false),
+        ] {
+            let mut request = Request::put("/").header("host", "box:8000");
+            for (name, value) in headers { request = request.header(*name, *value); }
+            let status = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap().status();
+            assert_eq!(status == StatusCode::OK, passes, "{headers:?}");
+        }
     }
     #[tokio::test]
     async fn unlock_attributes_wrong_stale_api_and_renewal() {

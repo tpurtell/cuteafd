@@ -8,7 +8,7 @@
 //! The start map depends on the package, the settings and this file alone. A file that can't be used is left out with one
 //! warning and the start is the one without a file: it never refuses a start.
 
-use crate::plan::checkpoint::{model_name, CheckpointView};
+use crate::plan::checkpoint::{index_totals, model_name, CheckpointView};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_cache::{
     plan_startup_fill_by_use, ExpertSwapBoundary, StartupFillBudget, StartupFillPlan, StartupLayerSpec,
@@ -126,6 +126,9 @@ impl SavedUse {
 
     pub fn path(&self) -> &Path { &self.path }
 
+    /// In seconds since 1970; 0 as long as there is no file.
+    pub fn saved_at(&self) -> u64 { self.record.saved_at }
+
     /// Every expert of each saved layer, most used first, equal ones by number. A layer without a count is left out.
     pub fn ranking(&self) -> BTreeMap<usize, Vec<usize>> {
         self.record.layers.iter().filter(|layer| layer.seen > 0.0).map(|LayerUse { layer, uses, .. }| {
@@ -229,16 +232,6 @@ fn file_name(package: &str) -> String {
     format!("expert-use-{name}.json")
 }
 
-/// The sum the package's index states for its tensors.
-fn package_bytes(view: &CheckpointView) -> u64 {
-    #[derive(Deserialize)]
-    struct Index { metadata: Option<Metadata> }
-    #[derive(Deserialize)]
-    struct Metadata { total_size: Option<serde_json::Number> }
-    std::fs::read(view.index_path()).ok().and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
-        .and_then(|index| index.metadata?.total_size?.as_u64()).unwrap_or(0)
-}
-
 /// The folder a launch finds its saved use in. Clones share one reading of the file, so that every admission of a process
 /// gets the same map, whoever replaces the file meanwhile.
 #[derive(Debug, Clone)]
@@ -256,7 +249,7 @@ impl SavedUseDir {
         match &*opened {
             Some(saved) if Package { bytes: 0, ..saved.record.package.clone() } == package => saved.clone(),
             _ => {
-                let package = Package { bytes: package_bytes(view), ..package };
+                let package = Package { bytes: index_totals(&view.index_path()).1, ..package };
                 opened.insert(Arc::new(SavedUse::open(&self.dir, package, routed))).clone()
             }
         }

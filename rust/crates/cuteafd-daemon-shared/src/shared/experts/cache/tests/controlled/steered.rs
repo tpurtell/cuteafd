@@ -294,6 +294,32 @@ fn a_map_that_does_not_fit_is_refused_and_changes_nothing() -> Result<()> {
     })
 }
 
+/// A folder that is no download is known by its name and by what its index states, wherever it lies.
+#[test]
+fn a_local_package_is_the_same_under_another_path() -> Result<()> {
+    with_rig(1, false, |rig, _| {
+        let hosts = [tempfile::tempdir()?, tempfile::tempdir()?];
+        let site = |rig: &Rig<'_>, host: usize, name: &str, index: Value| {
+            let folder = hosts[host].path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("model.safetensors.index.json"), index.to_string()).unwrap();
+            Site::steered(Some(rig.driver.steering()), folder.to_str().unwrap(), LONG)
+        };
+        let index = json!({"metadata": {"total_size": 70}, "weight_map": {"a": "1.safetensors", "b": "1.safetensors"}});
+        let map = site(rig, 0, "mine", index.clone()).map(rig)?["map"].clone();
+        assert_eq!(map["package"], json!({"id": "mine", "revision": null, "index": {"tensors": 2, "bytes": 70}, "layers": 1, "experts": 4}));
+        assert_eq!(site(rig, 1, "mine", index.clone()).moves(rig, json!({"map": map}))?, 0);
+        let (mut larger, mut more) = (index.clone(), index.clone());
+        larger["metadata"]["total_size"] = json!(71);
+        more["weight_map"]["c"] = json!("1.safetensors");
+        for (name, index) in [("mine", larger), ("mine", more), ("other", index)] {
+            let (status, answer) = site(rig, 0, name, index).ask(Method::POST, "/goal", json!({"goal": {"map": map}, "then": "locked"}));
+            assert!(status == StatusCode::CONFLICT && answer["error"]["message"].as_str().unwrap().contains("the map belongs to mine"), "{answer}");
+        }
+        Ok(())
+    })
+}
+
 /// Only the admin's cookie opens the routes, not the key of an API client. A change also has to come from the server's own page: the
 /// browser sends the cookie along for others.
 #[test]
@@ -490,12 +516,17 @@ fn a_map_with_pools_and_fixed_experts_becomes_the_same_goal_elsewhere() -> Resul
     let look = |epoch| BoundarySnapshot { epoch, pinned: false, in_flight: 0, ready_to_commit: 0, current_residents: Some(&residents) };
     let read = std::thread::scope(|scope| {
         let read = scope.spawn(|| site_a.ask(Method::GET, "/map", Value::Null).1);
-        while !a.apply_boundary(look(9)).unwrap().view_wanted { std::thread::sleep(Duration::from_millis(1)); }
+        let deadline = Instant::now() + LONG;
+        let asked = loop {
+            if let Some(asked) = a.apply_boundary(look(9)).unwrap().view_wanted { break asked; }
+            assert!(Instant::now() < deadline, "nobody asks");
+            std::thread::sleep(Duration::from_millis(1));
+        };
         let policy = AdaptivePerLayerPolicy::new(Default::default(), &[], Default::default()).unwrap();
-        a.show(View { epoch: 9, map: map.clone(), to_come: residents.clone(), policy });
+        a.show(asked, View { epoch: 9, map: map.clone(), to_come: residents.clone(), policy });
         read.join().unwrap()
     });
-    assert!(!a.apply_boundary(look(9))?.view_wanted, "answered once");
+    assert_eq!(a.apply_boundary(look(9))?.view_wanted, None, "answered once");
     assert_eq!(read, json!({"epoch": 9, "map": {"package": {"id": "org/model", "revision": "4bc2b405", "layers": 2, "experts": 8}, "layers": [
         {"layer": 5, "on_card_per_pool": [2, 1], "on_card": [0, 3, 6, 7], "decode_on_card": [3, 6]},
         {"layer": 7, "on_card_per_pool": [3], "on_card": [1, 2, 4], "decode_on_card": [1, 2, 4]}]}}));

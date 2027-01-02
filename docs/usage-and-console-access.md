@@ -98,8 +98,9 @@ viewers.
 - On `/usage` → Settings: "Clear full log" (payloads and media) or "Clear
   everything" (both tiers), or change retention, caps, media and the
   benchmark switch. `GET/PUT /console/usage/settings` take the same object.
-  Changes (`PUT`, `POST`) must come from the page itself: same-origin
-  `Sec-Fetch-Site`, a matching `Origin`, or the `x-cuteafd-console: 1` header.
+  Changes (`PUT`, `POST`) must come from the page itself: with a
+  `Sec-Fetch-Site` header only `same-origin` passes, without one a matching
+  `Origin` or the `x-cuteafd-console: 1` header.
 - Without a browser: `cuteafd usage clear-log`, `cuteafd usage clear` and
   `cuteafd usage export-csv [--range 7d] [--bench] [--out FILE]` (metadata
   only), each with `--dir ~/.cache/cuteafd/instances/<instance>/usage`. Stop the

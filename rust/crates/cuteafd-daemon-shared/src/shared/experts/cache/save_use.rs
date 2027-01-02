@@ -56,7 +56,8 @@ fn spawn(
                 }
                 failed = result.is_err();
             }
-            if !failed { saved_at.store(copied_at, Release); }
+            // Without a file nothing is saved, however often it is asked for.
+            if !failed && saved.saved_at() > 0 { saved_at.store(copied_at, Release); }
         }
         let _ = end.send(());
     });
@@ -81,7 +82,8 @@ impl SaveNow {
     /// Whether the writer still runs. It saves on its own thread, and [`Self::saved_at_ms`] tells when it has.
     pub fn ask(&self) -> bool { self.wake.send(false).is_ok() }
 
-    /// Up to when the file has all use, in milliseconds since 1970; `None` before the first save.
+    /// Up to when the file has all use, in milliseconds since 1970; `None` without a file: nothing was
+    /// counted yet.
     pub fn saved_at_ms(&self) -> Option<u64> { Some(self.saved_at.load(Acquire)).filter(|&at| at > 0) }
 }
 
@@ -105,7 +107,7 @@ impl UseWriter {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             Some((now.as_millis() as u64, observer.counts()))
         });
-        let saved_at = Arc::default();
+        let saved_at = Arc::new(AtomicU64::new(saved.saved_at() * 1000));
         let ended = spawn(saved.clone(), copies, Arc::clone(&saved_at), write)?;
         let stop = wake.clone();
         cuteafd_bench::at_stop(move || { let _ = stop.send(false); });

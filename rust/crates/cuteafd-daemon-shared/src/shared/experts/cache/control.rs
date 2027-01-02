@@ -24,7 +24,7 @@ use cuteafd_core::expert_cache::resident_bitset_words;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -755,8 +755,8 @@ pub struct BoundaryOutcome {
     /// With `apply_decode_goal`: the layers that got a set for decode asked for behind that goal. A goal asked for since then doesn't
     /// count yet.
     pub asked_behind_goal: BTreeSet<usize>,
-    /// Somebody waits for [`Controller::show`], also while the map is pinned.
-    pub view_wanted: bool,
+    /// Somebody waits for [`Controller::show`], also while the map is pinned: the requests that a copy made from now on answers.
+    pub view_wanted: Option<u64>,
     pub status: Status,
 }
 
@@ -800,10 +800,16 @@ struct Inner {
     asked_behind_goal: BTreeSet<usize>,
     transport_down: bool,
     pending: VecDeque<PendingRequest>,
-    views: Vec<mpsc::Sender<Arc<View>>>,
+    /// How many times a view was asked for, and how many of them [`Self::view`] answers.
+    views_asked: u64,
+    views_shown: u64,
+    view: Option<Arc<View>>,
+    shown: Arc<Condvar>,
 }
 
 impl Inner {
+    fn view_wanted(&self) -> Option<u64> { (self.views_asked > self.views_shown).then_some(self.views_asked) }
+
     fn needs_residents_snapshot(&self, epoch: u64) -> bool {
         if self
             .pending
@@ -925,10 +931,13 @@ impl ControllerHandle {
     /// does nothing for it otherwise: publishing every change would cost a copy in nearly every step of `run`, and a lock on
     /// the map would let a reader hold up a step.
     pub fn view(&self, wait: Duration) -> Option<Arc<View>> {
-        let (reader, view) = mpsc::channel();
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).views.push(reader);
+        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        inner.views_asked += 1;
+        let (asked, shown) = (inner.views_asked, Arc::clone(&inner.shown));
         self.wake.notify_one();
-        view.recv_timeout(wait).ok()
+        // Not one that was being copied before.
+        let (inner, _) = shown.wait_timeout_while(inner, wait, |inner| inner.views_shown < asked).unwrap_or_else(|e| e.into_inner());
+        inner.view.clone().filter(|_| inner.views_shown >= asked)
     }
 
     pub fn layout(&self) -> &GoalLayout { &self.layout }
@@ -971,7 +980,10 @@ impl Controller {
             asked_behind_goal: BTreeSet::new(),
             transport_down: false,
             pending: VecDeque::new(),
-            views: Vec::new(),
+            views_asked: 0,
+            views_shown: 0,
+            view: None,
+            shown: Arc::default(),
         }));
         Self {
             layout,
@@ -1087,12 +1099,11 @@ impl Controller {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).transport_down = true;
     }
 
-    /// Answers everybody who waits in [`ControllerHandle::view`].
-    pub fn show(&mut self, view: View) {
-        let view = Arc::new(view);
-        let readers = std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).views);
-        // One that no longer waits is no error.
-        for reader in readers { let _ = reader.send(Arc::clone(&view)); }
+    /// Answers the first `asked` requests of [`ControllerHandle::view`], as [`BoundaryOutcome::view_wanted`] counted them before the copy.
+    pub fn show(&mut self, asked: u64, view: View) {
+        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.views_shown, inner.view) = (asked, Some(Arc::new(view)));
+        inner.shown.notify_all();
     }
 
     /// Apply queued mode/goal transitions (strictly when `!snapshot.pinned`), refresh remaining
@@ -1137,7 +1148,7 @@ impl Controller {
                 applied_pending: false,
                 apply_decode_goal: None,
                 asked_behind_goal: BTreeSet::new(),
-                view_wanted: !inner.views.is_empty(),
+                view_wanted: inner.view_wanted(),
                 status: inner.status(),
             });
         }
@@ -1262,7 +1273,7 @@ impl Controller {
             applied_pending,
             apply_decode_goal,
             asked_behind_goal,
-            view_wanted: !inner.views.is_empty(),
+            view_wanted: inner.view_wanted(),
             status: inner.status(),
         })
     }

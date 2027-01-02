@@ -804,7 +804,7 @@ impl<'a> OnlineStepDriver<'a> {
         if let Some(share) = self.share.as_mut().filter(|_| locked || self.controller.drops_finish_times()) { share.drop_finish_times(); }
         self.controller.note_decode_sets_asked(self.coordinator.master().decode_sets_wait());
         if self.coordinator.is_transport_down() { self.controller.note_transport_down(); }
-        if outcome.view_wanted { self.controller.show(self.view()); }
+        if let Some(asked) = outcome.view_wanted { self.controller.show(asked, self.view()); }
         Ok(())
     }
 

@@ -100,6 +100,29 @@ fn use_is_saved_while_the_server_runs() {
     assert!(writes.try_recv().is_err(), "written without news at the end");
 }
 
+/// Without a file no time is told, so that nobody waits for a save of nothing. With one a save without news is as good as any.
+#[test]
+fn the_time_of_a_save_needs_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // Asks for a save and has it done.
+    let save = |waves: u32| {
+        let observer = counting();
+        let writer = UseWriter::start_with(&open(dir.path()), observer.clone(), LONG, SavedUse::write).unwrap();
+        let (now, before) = (writer.save_now(), writer.save_now().saved_at_ms());
+        for _ in 0..waves { wave(&observer, &[0], 1); }
+        assert!(now.ask());
+        drop(writer);
+        (before, now.saved_at_ms())
+    };
+    assert_eq!(save(0), (None, None));
+    assert!(!open(dir.path()).path().exists());
+    let (before, written) = save(3);
+    assert!(before.is_none() && written.is_some() && open(dir.path()).path().exists());
+    let (found, quiet) = save(0);
+    assert_eq!(found, Some(open(dir.path()).saved_at() * 1000), "of the server before");
+    assert!(quiet >= written && open(dir.path()).layer(4).unwrap().0.round() == 3.0);
+}
+
 /// However slow the disk is, the link counts on, and the end waits but not for ever.
 #[test]
 fn a_stuck_disk_holds_neither_the_link_nor_the_end() {

@@ -161,6 +161,17 @@ pub fn index_path(snapshot: &Path) -> Result<PathBuf> {
     Ok(snapshot.join(index_name(snapshot)?))
 }
 
+/// How many tensors an index has and the sum of their bytes that it states, 0 for what it doesn't.
+pub fn index_totals(index: &Path) -> (usize, u64) {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Index { metadata: Option<Metadata>, weight_map: BTreeMap<String, serde::de::IgnoredAny> }
+    #[derive(serde::Deserialize)]
+    struct Metadata { total_size: Option<serde_json::Number> }
+    let index: Index = std::fs::read(index).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    (index.weight_map.len(), index.metadata.and_then(|metadata| metadata.total_size?.as_u64()).unwrap_or(0))
+}
+
 impl CheckpointFormat {
     pub fn detect_view(view: &CheckpointView) -> Result<Self> {
         if view.fitq2().is_some() { return Ok(Self::HfIndexed); }
