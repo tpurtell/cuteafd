@@ -1408,3 +1408,17 @@ fn every_request_rings_and_a_refused_one_does_not() {
     handle.set_goal(goal(&[2, 3]), Mode::Hold).unwrap_err();
     assert!(!rings());
 }
+
+/// A goal asked for by another thread while the one before it is being installed doesn't change which sets that one leaves alone.
+#[test]
+fn a_goal_asked_for_during_an_install_comes_after_it() {
+    let residents = base_residents();
+    let goal = Goal::from_resident_maps(residents.clone());
+    let mut ctrl = Controller::new(two_layer_multi_pool_layout(), 1);
+    ctrl.set_goal(goal.clone(), Mode::Hold).unwrap();
+    ctrl.decode_set_asked(1);
+    let out = ctrl.apply_boundary(snap(1, false, 0, 0, &residents)).unwrap();
+    ctrl.set_goal(goal, Mode::Hold).unwrap();
+    assert!(out.apply_decode_goal.is_some());
+    assert_eq!(out.asked_behind_goal, set_of(&[1]));
+}

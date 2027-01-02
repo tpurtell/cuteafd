@@ -736,6 +736,9 @@ pub struct BoundaryOutcome {
     /// via [`Controller::decode_goal_installed`], carrying the per-layer `decode_on_card` sets to
     /// install (defaulting to all residents when the goal left `decode_on_card` as `None`).
     pub apply_decode_goal: Option<BTreeMap<usize, BTreeSet<usize>>>,
+    /// With `apply_decode_goal`: the layers that got a set for decode asked for behind that goal. A goal asked for since then doesn't
+    /// count yet.
+    pub asked_behind_goal: BTreeSet<usize>,
     pub status: Status,
 }
 
@@ -1030,11 +1033,6 @@ impl Controller {
         inner.decode_sets_asked = true;
     }
 
-    /// The layers whose latest set for decode was asked for behind the latest goal.
-    pub fn asked_behind_goal(&self) -> BTreeSet<usize> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).asked_behind_goal.clone()
-    }
-
     /// Whether sets for decode were asked for that are not taken over yet.
     pub fn note_decode_sets_asked(&mut self, asked: bool) {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).decode_sets_asked = asked;
@@ -1086,6 +1084,7 @@ impl Controller {
             return Ok(BoundaryOutcome {
                 applied_pending: false,
                 apply_decode_goal: None,
+                asked_behind_goal: BTreeSet::new(),
                 status: inner.status(),
             });
         }
@@ -1205,9 +1204,11 @@ impl Controller {
         }
 
         self.local = inner.local_state();
+        let asked_behind_goal = apply_decode_goal.as_ref().map(|_| inner.asked_behind_goal.clone()).unwrap_or_default();
         Ok(BoundaryOutcome {
             applied_pending,
             apply_decode_goal,
+            asked_behind_goal,
             status: inner.status(),
         })
     }

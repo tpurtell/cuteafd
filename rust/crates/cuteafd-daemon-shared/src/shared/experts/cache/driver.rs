@@ -764,7 +764,7 @@ impl<'a> OnlineStepDriver<'a> {
         // Of a goal and a decode set asked for by hand, the later one counts. A goal that names no set asks for all its residents. So a
         // set asked for behind the goal stays, in force or waiting for the end of a lock that comes with the goal.
         if let Some(sets) = outcome.apply_decode_goal {
-            let (behind, locks, mut waiting) = (self.controller.asked_behind_goal(), !self.controller.allows_decode_share_change(), Vec::new());
+            let (behind, locks, mut waiting) = (outcome.asked_behind_goal, !self.controller.allows_decode_share_change(), Vec::new());
             for (layer, experts) in sets {
                 if behind.contains(&layer) {
                     if !locks { continue; }
