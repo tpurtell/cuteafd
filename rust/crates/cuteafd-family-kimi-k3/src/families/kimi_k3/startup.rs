@@ -278,11 +278,11 @@ pub(super) fn validate_bms_prefill<const RANKS: usize>(
         && options.draft.is_none() && !options.graphs && !options.decode_graphs
         && options.verify_rows == 0 && options.decode_rows == 64
         && options.media.is_none() && matches!(options.marks, Marks::Fixed(1..)) && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
-        "Kimi BMS requires eager TP2 Context golden prefill and exact marks");
+        "Kimi BMS requires eager TP2 Context golden scoring and exact marks");
     Ok(())
 }
 
-/// Only golden prefill can bind the paired BMS readers and writers. The
+/// Only golden scoring can bind the paired BMS readers and writers. The
 /// ordinary projection and index programs are independent of the MLA pages.
 pub(super) fn load_bms_prefill<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
     programs: &'a cuteafd_ffi::programs::Programs<'a>,
