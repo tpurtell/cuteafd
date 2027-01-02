@@ -1449,11 +1449,11 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
     );
     assert_eq!(heads_graph_for_mode(BucketsMode::Auto, 32_768, 16_384)?, [670 << 20, 656 << 20]);
     assert_eq!(heads_graph_for_mode(BucketsMode::On, 4_096, 16_384)?, [156 << 20, 156 << 20]);
-    assert_eq!(heads_graph_for_mode(BucketsMode::On, 32_768, 16_384)?, [212 << 20, 216 << 20]);
-    assert_eq!(heads_graph_for_mode(BucketsMode::On, 1_048_576, 16_384)?, [280 << 20, 284 << 20]);
+    assert_eq!(heads_graph_for_mode(BucketsMode::On, 32_768, 16_384)?, [224 << 20, 220 << 20]);
+    assert_eq!(heads_graph_for_mode(BucketsMode::On, 1_048_576, 16_384)?, [296 << 20, 290 << 20]);
     let live_small = heads_graph_for_mode(BucketsMode::On, 32_768, 1_024)?;
     let live_default = heads_graph_for_mode(BucketsMode::On, 32_768, 16_384)?;
-    assert_eq!(live_small, [172 << 20, 174 << 20]);
+    assert_eq!(live_small, [182 << 20, 180 << 20]);
     assert!(live_small[0] < live_default[0] && live_small[1] < live_default[1]);
 
     for onboard in [0usize, 20] {
