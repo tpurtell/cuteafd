@@ -53,6 +53,7 @@ use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use super::head::GlmfHead;
 use crate::shared::target_head::TargetHead as TargetHeadRoute;
 use crate::shared::speculation::dflash::TargetHead;
+use crate::shared::experts::cache::OnlineStepDriver;
 use crate::shared::experts::fp8::{Fp8Experts, Fp8Layer};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, Tag};
@@ -2934,55 +2935,12 @@ impl<'a> GlmfEngine<'a> {
             .map(|rt| rt.borrow().telemetry())
     }
 
-    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
-    /// (`#1520` Step 4 Option C3). Background `#1518` pulls and async repacks continue running
-    /// while atomic map publication defers until [`Self::end_online_expert_round`] + boundary tick.
-    pub fn begin_online_expert_round(&self) {
-        let Some(partial) = &self.static_partial else {
-            return;
-        };
-        let Some(online_cell) = &partial.online else {
-            return;
-        };
-        let _ = online_cell.borrow_mut().begin_spec_round();
-    }
-
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while the active resident-expert map stays pinned.
-    pub fn pump_online_expert_transfers(&self) -> Result<()> {
-        let Some(partial) = &self.static_partial else {
-            return Ok(());
-        };
-        let Some(online_cell) = &partial.online else {
-            return Ok(());
-        };
-        online_cell.borrow_mut().pump_transfers()?;
-        Ok(())
-    }
-
-    /// Release the active round-level map pin before `Commit::publish` (or on error/cancel drop).
-    pub fn end_online_expert_round(&self) {
-        let Some(partial) = &self.static_partial else {
-            return;
-        };
-        let Some(online_cell) = &partial.online else {
-            return;
-        };
-        let _ = online_cell.borrow_mut().end_spec_round();
-    }
-
-    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
-    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
-    /// draining decode route deltas or ordering new swaps. No-op in `off` and `static` modes.
-    pub fn land_online_expert_transfers(&self) -> Result<()> {
-        let Some(partial) = &self.static_partial else {
-            return Ok(());
-        };
-        let Some(online_cell) = &partial.online else {
-            return Ok(());
-        };
-        online_cell.borrow_mut().land_transfers()?;
-        Ok(())
+    /// `run` on the online expert map.
+    pub fn with_expert_map<T>(&self, run: impl FnOnce(Option<&mut OnlineStepDriver<'a>>) -> T) -> T {
+        match self.static_partial.as_ref().and_then(|partial| partial.online.as_ref()) {
+            Some(online) => run(Some(&mut *online.borrow_mut())),
+            None => run(None),
+        }
     }
 
     #[cfg(test)]
@@ -3022,21 +2980,6 @@ impl<'a> GlmfEngine<'a> {
             trace: None,
             fixed_use: None,
         });
-        Ok(())
-    }
-
-    /// Legal step-boundary hook invoked between decode/verify steps (`Commit::publish`):
-    /// drains lock-free route deltas, polls completed step/repack fences without blocking,
-    /// commits ready swaps atomically into `MasterResidentTable`, and schedules new `#1518` pulls.
-    /// Zero `stream.drain()` stalls; no-op in `off` and `static` modes.
-    pub fn tick_online_expert_cache(&self) -> Result<()> {
-        let Some(partial) = &self.static_partial else {
-            return Ok(());
-        };
-        let Some(online_cell) = &partial.online else {
-            return Ok(());
-        };
-        online_cell.borrow_mut().tick()?;
         Ok(())
     }
 

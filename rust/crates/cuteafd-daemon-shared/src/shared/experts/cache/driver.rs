@@ -301,6 +301,9 @@ pub struct OnlineStepDriver<'a> {
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
     /// Saves the decode use for the next start, with a folder for it.
     save: Option<super::save_use::UseWriter>,
+    /// The next boundary fails with this message, like one whose card reports an error.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fail_next: Option<String>,
 }
 
 impl<'a> OnlineStepDriver<'a> {
@@ -714,6 +717,8 @@ impl<'a> OnlineStepDriver<'a> {
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
             share: None,
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
@@ -1041,36 +1046,30 @@ impl<'a> OnlineStepDriver<'a> {
         )
     }
 
-    /// Non-blocking mid-round `#1518` transfer pump: advances completed pulls straight into async
-    /// GPU repacks, frees staging slots of completed repacks into `ready_commits`, and schedules
-    /// new `#1518` pulls WITHOUT mutating the active resident-expert map or advancing `global_epoch`.
+    /// For [`Boundary::Pump`](super::Boundary::Pump) alone, while a round holds the map: counts the use, moves transfers and
+    /// repacks on, and orders new swaps. Commits nothing, and no share decides.
     pub fn pump_transfers(&mut self) -> Result<TickSummary> {
-        self.tick_inner(false, true)
+        self.tick_at(now_ns(), false)
     }
 
-    /// Non-blocking prefill-boundary landing (`#1743` / `#1649`): advances already-ordered
-    /// `#1518` pulls and async GPU repacks, frees staging slots, and commits ready swaps when
-    /// unpinned WITHOUT draining decode route deltas, ordering new swaps or letting the decode share
-    /// decide: prefill is no running time of decode.
+    /// For [`Boundary::Land`](super::Boundary::Land), and for a prefill that commits its own swaps: moves ordered transfers and
+    /// repacks on, and commits finished swaps unless a round holds the map. Counts no use, orders nothing, and has no way to
+    /// the decode share: prefill is no running time of decode.
     pub fn land_transfers(&mut self) -> Result<TickSummary> {
-        self.tick_inner(true, false)
+        self.land_transfers_at(now_ns())
     }
 
-    /// Legal step-boundary hook: drains lock-free route deltas, polls finished step/repack fences
-    /// without blocking, commits ready swaps atomically into `MasterResidentTable` (when unpinned),
-    /// and schedules new `#1518` pulls. Zero `stream.drain()` stalls.
-    pub fn tick(&mut self) -> Result<TickSummary> {
-        self.tick_inner(true, true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
-        self.tick_at_inner(now, allow_commit, true)
-    }
-
-    #[cfg(test)]
     pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> {
-        self.tick_at_inner(now, true, false)
+        if self.steer(now)? { return Ok(TickSummary::default()); }
+        let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
+        let summary = self.coordinator.land_transfers(now, fences)?;
+        Ok(self.record(now, summary, true, [0, 0], 0))
+    }
+
+    /// For [`Boundary::Tick`](super::Boundary::Tick), behind a decode step: counts the use, lets the decode share decide, commits
+    /// finished swaps unless a round holds the map, and orders new ones. Waits for nothing.
+    pub fn tick(&mut self) -> Result<TickSummary> {
+        self.tick_at(now_ns(), true)
     }
 
     #[cfg(test)]
@@ -1078,62 +1077,69 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.slot_card_states(slot)
     }
 
-    fn tick_inner(&mut self, allow_commit: bool, allow_order: bool) -> Result<TickSummary> {
-        self.tick_at_inner(now_ns(), allow_commit, allow_order)
+    /// Pulls that have ended, counted once their end shows to the next pump, landing or tick.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pulls_ended(&self) -> u64 {
+        self.coordinator.pull_client().map_or(0, |pulls| pulls.transport().finished())
     }
 
-    fn tick_at_inner(&mut self, now: u64, allow_commit: bool, allow_order: bool) -> Result<TickSummary> {
-        if let Some((trace, mode)) = &mut self.trace {
-            if let Some(controls) = mode.poll(now) {
-                self.coordinator.set_controls(controls);
-                let map: BTreeMap<_, _> = self.coordinator.master().layers()
-                    .map(|(&layer, state)| (layer, state.resident_experts())).collect();
-                trace.write(serde_json::json!({"type": "map", "ns": now, "layers": map}));
-            }
-            if self.coordinator.is_frozen() {
-                return Ok(TickSummary::default());
-            }
+    /// Follows the swap trace's controls. Whether they freeze the map.
+    fn steer(&mut self, now: u64) -> Result<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(message) = self.fail_next.take() { anyhow::bail!("{message}"); }
+        let Some((trace, mode)) = &mut self.trace else { return Ok(false) };
+        if let Some(controls) = mode.poll(now) {
+            self.coordinator.set_controls(controls);
+            let map: BTreeMap<_, _> = self.coordinator.master().layers()
+                .map(|(&layer, state)| (layer, state.resident_experts())).collect();
+            trace.write(serde_json::json!({"type": "map", "ns": now, "layers": map}));
         }
+        Ok(self.coordinator.is_frozen())
+    }
+
+    /// Whether a step has ended on every card.
+    fn step_fences<'s>(
+        library: &'s NativeLibrary,
+        cards: &'s [DriverCard<'a>],
+        active: &'s mut BTreeMap<u64, (usize, Vec<bool>)>,
+        free: &'s mut VecDeque<usize>,
+    ) -> impl FnMut(u64) -> Result<bool> + 's {
+        move |fence| Self::poll_step_event_inner(library, cards, active, free, fence)
+    }
+
+    /// A tick, or a pump without `allow_commit`.
+    pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
+        if self.steer(now)? { return Ok(TickSummary::default()); }
         let read = now_ns();
-        let due = allow_order && self.coordinator.decision_due(now);
+        let due = self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
-        // Before the tick, which takes the sets over. Not at a landing: to the share each of its steps is a decode step.
-        let sets_changed = if allow_commit && allow_order { self.decide_share(now)? } else { 0 };
+        // Before the tick, which takes the sets over.
+        let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
         let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
-        let library = self.library;
-        let cards = &self.cards;
-        let active_step_events = &mut self.active_step_events;
-        let free_step_event_slots = &mut self.free_step_event_slots;
-        let poll_fence = |fence_id| {
-            Self::poll_step_event_inner(
-                library,
-                cards,
-                active_step_events,
-                free_step_event_slots,
-                fence_id,
-            )
-        };
-        let summary = if !allow_order {
-            debug_assert!(allow_commit, "land_transfers always permits unpinned commits");
-            self.coordinator.land_transfers(now, poll_fence)?
-        } else if allow_commit {
-            self.coordinator.tick(now, deltas, poll_fence)?
+        let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
+        let summary = if allow_commit {
+            self.coordinator.tick(now, deltas, fences)?
         } else {
-            self.coordinator
-                .pump_transfers(now, deltas, poll_fence)?
+            self.coordinator.pump_transfers(now, deltas, fences)?
         };
+        Ok(self.record(now, summary, allow_commit, [drained - read, shared - drained], sets_changed))
+    }
+
+    /// Tells the statistics, the trace and the log what a tick or a landing did. `ns` is what reading the use and deciding the
+    /// share took.
+    fn record(&mut self, now: u64, summary: TickSummary, publish: bool, ns: [u64; 2], sets_changed: usize) -> TickSummary {
         if summary.swaps_requested + summary.swaps_committed > 0 {
             let t = self.coordinator.telemetry();
             super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
         }
         if let Some((trace, _)) = &self.trace {
             let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
-            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
-                "share": us(shared - drained), "sets_changed": sets_changed,
+            trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(ns[0]),
+                "share": us(ns[1]), "sets_changed": sets_changed,
                 "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
-                "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
+                "advance": us(parts.advance), "select": us(parts.select), "publish": publish,
                 "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
         }
         let should_log = summary.slots_quarantined > 0
@@ -1172,7 +1178,7 @@ impl<'a> OnlineStepDriver<'a> {
                 "EXPERT_SWAP_BOUNDARY=on telemetry"
             );
         }
-        Ok(summary)
+        summary
     }
 
     /// Single-card convenience wrapper for [`Self::begin_step_multi`].

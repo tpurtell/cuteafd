@@ -26,7 +26,7 @@ use super::{
 use crate::shared::{
     bms_mla::open_pages::page_parts,
     bms_seal::append_pieces,
-    experts::cache::OnlineCacheTelemetry,
+    experts::cache::{Boundary, OnlineCacheTelemetry},
     golden_identity::{map_lossless::{self, map_lossless, most_likely, Drafting},
         hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
         Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
@@ -323,6 +323,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 logits
             }
         }.context("a decode step without logits")?;
+        backend.at_expert_boundary(Boundary::Tick)?;
         self.seal(s.iter().map(|(placement, rows)| (&**placement, rows.len())))?;
         rows_of(backend, logits)
     }
@@ -346,10 +347,15 @@ impl Runner for Mounted<'_, '_> {
         if waves == 1 {
             backend.prefill_alone(s, before, self.pool()?)?;
         } else {
-            for tokens in before.chunks(limits.rows * limits.waves) { backend.prefill_device(s, tokens, 0, self.pool()?)?; }
+            for tokens in before.chunks(limits.rows * limits.waves) {
+                backend.prefill_device(s, tokens, 0, self.pool()?)?;
+                // As behind `prefill_alone`, so that both runs score the same rows with the same map.
+                backend.at_expert_boundary(Boundary::Land)?;
+            }
         }
         let mut out = Rows::new();
         backend.prefill_scored(s, scored, self.pool()?, |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
+        backend.at_expert_boundary(Boundary::Land)?;
         ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
         Ok(out.split_off(out.len() - rows))
     }
@@ -415,6 +421,7 @@ impl Packed for Mounted<'_, '_> {
             Ok(Ok(()))
         })?;
         outcomes.into_iter().collect::<Result<()>>()?;
+        backend.at_expert_boundary(Boundary::Land)?;
         Ok(out)
     }
 
@@ -436,6 +443,7 @@ impl Proposer for Mounted<'_, '_> {
         let logits = backend.verify_device(&mut rows, true, self.pool()?)?.context("a step of proposed rows without logits")?;
         let logits = rows_of(backend, logits)?;
         self.accept(s, true)?;
+        backend.at_expert_boundary(Boundary::Tick)?;
         if stands_in { backend.host().taps = None; }
         self.seal(s.iter().map(|(placement, _, keep)| (&**placement, *keep)))?;
         Ok(logits)
@@ -455,6 +463,7 @@ impl Drafting for Mounted<'_, '_> {
         for chunk in prompt.chunks(limits.rows * limits.waves) {
             let start = s.len;
             last = rows_of(backend, backend.prefill_device(s, chunk, 1, self.pool()?)?.context("a prefill call without logits")?)?;
+            backend.at_expert_boundary(Boundary::Land)?;
             let next = match prompt.get(s.len) { Some(&token) => token, None => most_likely(&last[0])? };
             backend.prefill_draft(s, start, chunk, Some(next), draft)?;
         }
@@ -472,7 +481,7 @@ impl Drafting for Mounted<'_, '_> {
     }
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
-        self.backend.pump_expert_transfers()?;
+        self.backend.at_expert_boundary(Boundary::Pump)?;
         if let Some(online) = self.backend.host().online_expert_cache_mut() { online.map_verify(s.len()); }
         rows_of(self.backend, self.backend.verify_device(s, true, self.pool()?)?.context("a verify step without logits")?)
     }
@@ -486,12 +495,13 @@ impl Drafting for Mounted<'_, '_> {
                 kept: Some((kept.keep, kept.next)), finished: false, neural: true }
         }).collect::<Vec<_>>();
         self.backend.accept(&mut verified, true)?;
+        self.backend.at_expert_boundary(Boundary::Tick)?;
         self.seal(s.iter().map(|kept| (&*kept.sequence, kept.keep)))
     }
 
     fn hold_map(&mut self, hold: bool) -> Result<()> {
-        if hold { return self.backend.begin_expert_round(); }
-        self.backend.end_expert_round();
+        if hold { return self.backend.at_expert_boundary(Boundary::Hold); }
+        self.backend.release_expert_map();
         Ok(())
     }
 

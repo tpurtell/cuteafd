@@ -1062,10 +1062,6 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         "masked decode wave must transport exact cold bitmasks"
     );
 
-    // Exercise injected online tick error hook cleanly.
-    partial.fail_next_online_tick = Some("injected online tick failure".into());
-    let tick_err = format!("{:#}", partial.tick().unwrap_err());
-    assert!(tick_err.contains("injected online tick failure"), "{tick_err}");
     partial.drain_repack_shutdown()?;
     // The decode wave, with the experts the card computed (0 and 1) like those of the Sparks (#1752).
     drop(partial);

@@ -14,6 +14,7 @@
 //!   quarantine on unproven drain), and complete-layer table synchronization.
 //! - [`fitq2_repack::Fitq2RepackPlan`]: zero-custom-kernel async DMA `TP-Spark -> TP-RTX` repack.
 
+pub mod boundary;
 pub mod control;
 mod decode_share;
 pub mod driver;
@@ -32,6 +33,7 @@ pub mod route_observer;
 pub mod test_pull_harness;
 pub mod trace;
 
+pub use boundary::Boundary;
 pub use driver::{CardStepStreams, ExpertMapState, OnlineStepDriver, MAX_CARD_READER_STREAMS};
 pub use epoch::{
     CardTransferState, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::{in_online_step, OnlineCacheTelemetry, OnlineStepDriver},
+    experts::cache::{boundary, in_online_step, Boundary, OnlineCacheTelemetry, OnlineStepDriver},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -296,7 +296,7 @@ impl<'a, M> Backend<'a, M> {
     /// counters. `None` without `EXPERT_SWAP_BOUNDARY=on`.
     pub(super) fn tick_experts(&self) -> Result<Option<OnlineCacheTelemetry>> {
         self.guarded(|host| {
-            host.tick_online_expert_cache()?;
+            Boundary::Tick.run(host.online_expert_cache_mut())?;
             Ok(host.online_expert_cache_telemetry())
         })
     }
@@ -415,7 +415,7 @@ impl<'a, M> Backend<'a, M> {
     /// Prefills the next rows of a sequence as one unit with nothing else in flight.
     pub(super) fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
         self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })?;
-        self.guarded(|host| host.land_online_expert_transfers())
+        self.guarded(|host| Boundary::Land.run(host.online_expert_cache_mut()))
     }
 
     fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
@@ -799,9 +799,6 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             placement.len += tokens.len();
             self.window.borrow_mut().commit(placement.slot, placement.len)?;
         }
-        // Route through `self.guarded` so a CUDA completion-event query error marks the backend
-        // failed and drains its streams cleanly rather than leaving a live backend after a failed tick.
-        self.guarded(|host| host.tick_online_expert_cache())?;
         Ok(Some(logits))
     }
     fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.lead().bms.is_some().then_some(self) }
@@ -926,31 +923,14 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         for seq in verified {
             if let Some((_, next)) = seq.neural_kept() { (seq.seq.ready, seq.seq.anchor) = (true, Some(next)); }
         }
-        // Step-boundary online expert cache tick (`#1520` Step 3 / `#1567`): zero-stall, no-op in `off`/`static`.
-        // Routed through `self.guarded` so any CUDA event query failure marks the backend failed and drains streams.
-        self.guarded(|host| host.tick_online_expert_cache())?;
         Ok(())
     }
 
-    fn begin_expert_round(&self) -> Result<()> {
-        // Validate live + spark_waves health BEFORE acquiring the map pin so a guarded postcheck
-        // failure can never leak a pin before the caller constructs `ExpertRoundGuard`.
-        self.guarded(|_| Ok(()))?;
-        self.host.borrow_mut().begin_online_expert_round();
-        Ok(())
+    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+        self.guarded(|host| at.run(host.online_expert_cache_mut()))
     }
 
-    fn pump_expert_transfers(&self) -> Result<()> {
-        self.guarded(|host| host.pump_online_expert_transfers())
-    }
-
-    fn end_expert_round(&self) {
-        self.host.borrow_mut().end_online_expert_round();
-    }
-
-    fn land_expert_transfers(&self) -> Result<()> {
-        self.guarded(|host| host.land_online_expert_transfers())
-    }
+    fn release_expert_map(&self) { boundary::release(self.host.borrow_mut().online_expert_cache_mut()); }
 }
 
 /// The scheduler seals what a round has accepted, before the rows of the next one.

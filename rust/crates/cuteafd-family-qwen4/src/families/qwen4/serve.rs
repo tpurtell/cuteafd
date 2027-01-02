@@ -26,7 +26,7 @@
 use super::engine::{Qwen4Engine, DECODE_ROWS};
 use super::prefix::Qwen4Prefix;
 use super::open;
-use crate::shared::{console, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
+use crate::shared::{console, experts::cache::Boundary, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
     prefill_share::DecodeShareArgs};
 pub use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_ffi::memory_ledger::physical_observation::Scope;
@@ -704,15 +704,12 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
         _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
         if !self.block() {
-            let logits = self.engine.verify_device_ungraphed(sequences, false)?;
-            self.engine.tick_online_expert_cache_guarded()?;
-            return Ok(logits);
+            return self.engine.verify_device_ungraphed(sequences, false);
         }
         let appended = sequences.iter().map(|(placement, tokens)|
             Ok((usize::try_from(placement.slot)?, placement.len, tokens.len()))).collect::<Result<Vec<_>>>()?;
         let logits = self.engine.verify_device_ungraphed(sequences, false)?;
         super::dflash::score_rows(self.engine, &appended)?;
-        self.engine.tick_online_expert_cache_guarded()?;
         Ok(logits)
     }
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
@@ -755,24 +752,13 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()> {
         if self.block() {
-            super::dflash::accept(self.engine, verified, speculative)?;
+            super::dflash::accept(self.engine, verified, speculative)
         } else {
-            super::speculate::accept(self.engine, verified, speculative)?;
+            super::speculate::accept(self.engine, verified, speculative)
         }
-        self.engine.tick_online_expert_cache_guarded()
     }
-    fn begin_expert_round(&self) -> Result<()> {
-        self.engine.begin_online_expert_round()
-    }
-    fn pump_expert_transfers(&self) -> Result<()> {
-        self.engine.pump_online_expert_transfers_guarded()
-    }
-    fn end_expert_round(&self) {
-        self.engine.end_online_expert_round();
-    }
-    fn land_expert_transfers(&self) -> Result<()> {
-        self.engine.land_online_expert_transfers_guarded()
-    }
+    fn at_expert_boundary(&self, at: Boundary) -> Result<()> { self.engine.at_expert_boundary(at) }
+    fn release_expert_map(&self) { self.engine.release_expert_map(); }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()
     }
@@ -997,10 +983,14 @@ mod verify_row_shape_tests {
     }
 
     #[test]
-    fn qwen4_land_expert_transfers_covers_off_static_and_on() -> Result<()> {
-        use crate::shared::experts::cache::test_pull_harness::{
-            assert_online_land_contract, build_single_card_driver,
-        };
+    fn qwen4_expert_boundaries_cover_off_static_and_on() -> Result<()> {
+        use crate::shared::experts::cache::Boundary;
+        [Boundary::Land, Boundary::Pump, Boundary::Tick].into_iter().try_for_each(expert_boundaries)
+    }
+
+    /// An error at `failing` ends the engine.
+    fn expert_boundaries(failing: crate::shared::experts::cache::Boundary) -> Result<()> {
+        use crate::shared::experts::cache::{test_pull_harness::{assert_online_land_contract, build_single_card_driver}, Boundary};
         use super::super::engine::{Experts, HybridExperts};
         use super::super::expert_cache::PartialExpertCache;
         use std::cell::RefCell;
@@ -1061,16 +1051,16 @@ mod verify_row_shape_tests {
         };
 
         // `off`: no partial cache.
-        Qwen4Backend { engine: &engine, opened: &opened }.land_expert_transfers()?;
+        Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Land)?;
 
         // `static`: partial cache with `online: None`.
         engine.set_experts(Experts::Hybrid(HybridExperts {
             partial: Some(RefCell::new(PartialExpertCache::for_online_test(device, None)?)),
             local: None, local_layers: Vec::new(), transport: Vec::new(), mtp: None, terminal: None,
         }));
-        Qwen4Backend { engine: &engine, opened: &opened }.land_expert_transfers()?;
+        Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Land)?;
 
-        // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
+        // `on`: a live driver.
         let snap = tempfile::tempdir()?;
         let (driver, _drv_stream, data_done) = build_single_card_driver(&library, snap.path(), "qwen4")?;
         let observer = driver.observer();
@@ -1084,11 +1074,14 @@ mod verify_row_shape_tests {
             || engine.online_expert_cache_telemetry().expect("online telemetry"),
             &observer,
             &data_done,
-            || backend.begin_expert_round(),
-            || engine.tick_online_expert_cache_guarded(),
-            || backend.land_expert_transfers(),
-            || backend.end_expert_round(),
-        )
+            |at| backend.at_expert_boundary(at),
+            || backend.release_expert_map(),
+        )?;
+        engine.with_expert_map(|map| map.unwrap().fail_next = Some("injected failure".into()));
+        let error = backend.at_expert_boundary(failing).unwrap_err();
+        assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
+        assert!(engine.require_live().is_err(), "{failing:?}: the engine goes on after an error");
+        Ok(())
     }
 }
 
