@@ -1,6 +1,6 @@
 //! What an idle server orders, when it stops, and that a pause is no time for the policy.
 use super::{
-    controlled::{with_rig, Rig, MS, S},
+    controlled::{rung, with_rig, Rig, MS, S},
     *,
 };
 use crate::shared::experts::cache::control::Mode;
@@ -43,16 +43,15 @@ impl Server {
         Ok(self.coord.come_back(self.now, Order::Policy, &summary))
     }
 
-    /// Idle boundaries until nothing is left to wait for, while the transfers and repacks end as they should. How many.
-    fn rest(&mut self) -> Result<usize> {
-        for boundaries in 1..2_000 {
-            let again = self.idle()?;
-            if again.is_none() && self.coord.staging().active_count() == 0 { return Ok(boundaries); }
-            self.now += again.map_or(MS, |again| again.as_nanos() as u64);
-            self.end_all(State::Complete);
-            self.end_repacks();
-        }
-        bail!("an idle server finds no rest: {:?}", self.coord.telemetry())
+    /// An idle boundary, and whether anything wakes the server after it: a timer, or the end of a transfer. Work that is left without
+    /// either would wait for the next request.
+    fn wakes(&mut self) -> Result<Option<Duration>> {
+        let again = self.idle()?;
+        let ring = (!self.under_way().is_empty()).then_some(MS).map(Duration::from_nanos);
+        let wakes = again.into_iter().chain(ring).min();
+        let t = self.coord.telemetry();
+        ensure!(wakes.is_some() || t.active_staging_slots + t.ready_commits_pending == 0, "nothing wakes the server for the rest: {t:?}");
+        Ok(wakes)
     }
 
     fn end_all(&self, state: State) {
@@ -114,8 +113,7 @@ fn an_idle_server_works_off_what_the_policy_wants_and_is_silent() -> Result<()> 
         assert!(moves > 6, "too little to do: {moves}");
         server.now += MS;
         for _ in 0..1_000 {
-            let again = server.idle()?;
-            if again.is_none() && server.coord.staging().active_count() == 0 { break; }
+            if server.wakes()?.is_none() { break; }
             server.now += 600 * S;
             server.end_all(State::Complete);
             server.end_repacks();
@@ -282,14 +280,15 @@ fn silent_sparks_get_no_row_of_further_orders() -> Result<()> {
         assert_eq!(first.len(), 3, "one per pool");
         let silent = group(first[0].1.expert as usize);
         // From now on every transfer of this group stays unfinished.
-        for _ in 0..60 {
+        for rounds in 0.. {
+            assert!(rounds < 200, "no end: {:?}", server.coord.telemetry());
             for (ticket, key) in server.under_way() {
                 let state = if group(key.expert as usize) == silent { State::Failed(failure) } else { State::Complete };
                 server.coord.pull_client().unwrap().set_state(ticket, state);
             }
             server.end_repacks();
             server.now += S;
-            server.idle()?;
+            if server.wakes()?.is_none() { break; }
         }
         let later = &server.ordered()[3..];
         assert!(later.iter().all(|&(_, expert)| group(expert) != silent), "{groups} groups: {later:?}");
@@ -322,6 +321,28 @@ fn refused_experts_neither_end_the_work_nor_repeat() -> Result<()> {
     }
     // Experts 3 (the spare slot's) and 0 to 2 are used too little to be worth a move.
     assert_eq!((server.coord.telemetry().pull_failed_mismatch, server.ordered().len()), (24, 0), "each of the 12 experts per layer once");
+    Ok(())
+}
+
+/// A measurement paces the orders. An idle server comes back for the next one when it is allowed, by one timer, though nothing rings then.
+#[test]
+fn paced_orders_go_on_when_the_pace_allows() -> Result<()> {
+    let mut server = Server::start(4, &[3, 4, 9], 8, 4)?;
+    server.coord.set_controls(trace::Controls::parse("run 1").unwrap());
+    server.decode(false, &[(3, ONE), (4, ONE), (9, ONE)])?;
+    let (begin, mut ordered_at, mut boundaries) = (server.now, Vec::new(), 0);
+    while let Some(wakes) = server.wakes()? {
+        if server.ordered().len() > ordered_at.len() { ordered_at.push(server.now - begin); }
+        boundaries += 1;
+        assert!(boundaries < 30, "a timer that is too short: {:?}", server.coord.telemetry());
+        server.now += wakes.as_nanos() as u64;
+        server.end_all(State::Complete);
+        server.end_repacks();
+    }
+    assert_eq!(ordered_at, [0, S, 2 * S]);
+    assert_eq!((server.ordered().len(), server.coord.telemetry().swaps_committed), (3, 3));
+    server.now += HOUR;
+    assert_eq!(server.wakes()?, None);
     Ok(())
 }
 
@@ -430,6 +451,48 @@ fn a_goal_reached_in_a_pause_stays_until_there_is_new_use() -> Result<()> {
             assert_eq!((rig.driver.resident_experts(rig.layer), rig.driver.telemetry().swaps_requested), (Some(vec![resident]), moves));
             rig.decode(200, 1, 2, false)?;
             assert_eq!(rig.driver.telemetry().swaps_requested, moves + 1, "the policy goes on with the next use");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A goal that the map has already, and a swap under way that takes it away: the idle server moves back once. Its ring for that doesn't keep
+/// it awake, and the policy, which may go on behind the goal (`run`), leaves it alone.
+#[test]
+fn a_goal_that_a_swap_left_is_gone_back_to_once_and_then_stays() -> Result<()> {
+    for cards in [1, 2] {
+        with_rig(cards, false, |rig, _| {
+            rig.order(3)?;
+            rig.wave(1, 3, false);
+            rig.control.set_goal(rig.goal(0, true), Mode::Run)?;
+            rig.transfers_end();
+            let mut looks = 0;
+            while rig.driver.telemetry().swaps_requested < 2 {
+                let again = rig.at(Boundary::Idle)?.again;
+                looks += 1;
+                assert!(looks < 2_000, "nobody goes back: {:?}", rig.driver.telemetry());
+                if let Some(again) = again { rig.now += again.as_nanos() as u64; } else {
+                    assert!(rung(rig) || rig.driver.telemetry().swaps_requested == 2, "nothing wakes the server for the move back");
+                }
+            }
+            rig.transfers_end();
+            rig.idle()?;
+            let mut rings = 0;
+            while rung(rig) {
+                rig.idle()?;
+                rings += 1;
+                assert!(rings < 3, "the ring keeps the server awake");
+            }
+            for _ in 0..3 {
+                rig.now += HOUR;
+                assert_eq!((rig.idle()?, rung(rig)), (1, false), "silence");
+            }
+            let t = rig.driver.telemetry();
+            assert_eq!((rig.see()?.residents, t.swaps_requested, t.swaps_committed), (vec![0], 2, 2), "{cards} cards");
+            assert!(!rig.control.status().has_goal, "the goal is over, and the policy may go on");
+            rig.decode(200, 1, 3, false)?;
+            assert_eq!(rig.driver.telemetry().swaps_requested, 3, "with the next use it does");
             Ok(())
         })?;
     }

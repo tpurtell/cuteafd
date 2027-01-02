@@ -10289,6 +10289,7 @@ mod probed_decode_tests {
                 assert_eq!([next_event(&happened), next_event(&happened)], ["poll_idle", "idle"]);
                 sleeps.recv_timeout(Duration::from_secs(5)).expect("the server does not sleep");
                 assert_eq!(committed.load(Ordering::Acquire), 0, "the transfer is held");
+                assert_silent(&happened, "only its ring wakes the server");
                 held.store(false, Ordering::Release);
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while committed.load(Ordering::Acquire) == 0 {

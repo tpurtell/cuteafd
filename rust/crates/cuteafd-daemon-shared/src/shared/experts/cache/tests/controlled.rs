@@ -668,7 +668,7 @@ mod goal_moves {
         for ready in coord.repack_mut().ready.values_mut() { *ready = Ok(true); }
         assert_eq!(boundary(&mut coord, &mut controller, S + 2 * MS, false, None)?, []);
         assert_eq!((coord.staging().active_count(), coord.master().retiring_count()), (0, 0), "nothing else is left to wait for");
-        assert_eq!(coord.order_again(S + 2 * MS), Some(Duration::from_millis(998)));
+        assert_eq!(coord.order_again(S + 2 * MS, Order::by(&controller)), Some(Duration::from_millis(998)));
         assert_eq!(boundary(&mut coord, &mut controller, 2 * S, false, None)?, [(4, 5)]);
         Ok(())
     }
@@ -704,7 +704,7 @@ fn rest(rig: &mut Rig<'_>) -> Result<()> {
 }
 
 /// Whether somebody has rung since the last look.
-fn rung(rig: &Rig<'_>) -> bool {
+pub(super) fn rung(rig: &Rig<'_>) -> bool {
     let (wake, runtime) = (rig.driver.wake(), tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
     runtime.block_on(async { tokio::time::timeout(Duration::ZERO, wake.notified()).await.is_ok() })
 }
