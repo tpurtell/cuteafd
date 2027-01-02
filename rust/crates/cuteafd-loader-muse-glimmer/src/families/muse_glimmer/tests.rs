@@ -181,12 +181,42 @@ fn dense_fitq2_k6() -> Result<()> {
     for ranks in [1, 2] {
         let weights = ck.weights(ranks - 1, ranks)?;
         assert_eq!(weights.dense.len(), 52 * 8);
+        // The fixture assigns a distinct input-sign record to each projection.
+        assert!(crate::plan::admission::attention_stack(&weights.dense).is_none());
         assert_eq!(weights.slices.len(), 52 * 4 + 3);
         assert_eq!(weights.vision.is_some(), ranks == 1);
         assert_eq!(weights.slices["lm_head.weight"].rows.len(), 202048 / ranks);
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires cached Muse-Glimmer-1.5-30B-FITQ2-K6 snapshot"]
+fn planar_attention_checkpoint_signs_and_striped_scratch() -> Result<()> {
+    use crate::plan::admission::{attention_stack, dense_scratch_layout};
+    use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+    let ck = Checkpoint::open(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?))?;
+    for (rank, ranks) in [(0, 1), (0, 2), (1, 2)] {
+        let mut dense = ck.weights(rank, ranks)?.dense;
+        let key = attention_stack(&dense).expect("shared Q/K/V/gate signs");
+        let widths = [4096, 256, 256, 4096].map(|w| w / ranks);
+        assert_eq!(key.widths(), widths);
+        let bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, key.input(), key.output())?;
+        for rows in [1, 64, 96, 128] {
+            let mut layout = dense_scratch_layout(
+                &dense, rows, rows, fitq_prefill::Policy::Int8, fitq_decode::Policy::Int8, None,
+            )?.unwrap();
+            let before = layout.clone();
+            layout.cover_a8_decode_stack(rows.min(64), key.output(), bytes)?;
+            assert_eq!(layout, before);
+        }
+        dense.iter_mut().find(|d| d.stem.ends_with(".self_attn.k_proj")).unwrap()
+            .in_signs_part.byte_offset += 16;
+        assert!(attention_stack(&dense).is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn vision_manifest_needs_only_the_bf16_index() -> Result<()> {
     use cuteafd_loader_plan::plan::files::{manifest_with_families, ReadRole};

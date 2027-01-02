@@ -6,7 +6,7 @@ use super::*;
 /// The matrices of a stack: `input` features, the outputs of each matrix in row order, and their one code. Only
 /// [`Self::new`] makes one, so every size of a launch of up to [`FITQ_A8_DECODE_MAX_ROWS`] rows fits a `usize`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct A8StackKey { input: usize, widths: Vec<usize>, bits: usize, codebook: String, output: usize, payloads: Vec<usize> }
+pub struct A8StackKey { input: usize, widths: Vec<usize>, bits: usize, codebook: String, output: usize, payloads: Vec<usize>, planar: bool }
 
 impl A8StackKey {
     /// `None`: no stacked launch can serve these matrices.
@@ -20,10 +20,13 @@ impl A8StackKey {
         let output = widths.iter().try_fold(0usize, |sum, &n| sum.checked_add(n))?;
         // F32 rows are the widest plane of either side.
         for features in [input, output] { features.checked_mul(4)?.checked_mul(FITQ_A8_DECODE_MAX_ROWS)?; }
-        Some(Self { input, widths, bits, codebook: codebook.to_owned(), output, payloads })
+        Some(Self { input, widths, bits, codebook: codebook.to_owned(), output, payloads, planar: false })
     }
+    /// Select direct BF16 output planes instead of a row-wise concatenation.
+    pub fn planar(mut self) -> Self { self.planar = true; self }
     pub fn input(&self) -> usize { self.input }
     pub fn widths(&self) -> &[usize] { &self.widths }
+    pub fn bits(&self) -> usize { self.bits }
     pub fn codebook(&self) -> &str { &self.codebook }
     /// Outputs of all matrices together.
     pub fn output(&self) -> usize { self.output }
@@ -50,8 +53,9 @@ fn numbered(prefix: &str, count: usize) -> Vec<String> { (0..count).map(|i| form
 fn core_pointers(count: usize) -> Vec<String> {
     numbered("payload", count).into_iter().chain(["scratch", "output"].map(String::from)).collect()
 }
-fn output_pointers(count: usize) -> Vec<String> {
-    ["input".to_owned()].into_iter().chain(numbered("svh", count)).chain(["output".to_owned()]).collect()
+fn output_pointers(count: usize, planar: bool) -> Vec<String> {
+    let outputs = if planar { numbered("output", count) } else { vec!["output".to_owned()] };
+    ["input".to_owned()].into_iter().chain(numbered("svh", count)).chain(outputs).collect()
 }
 
 /// Stack label and exact geometry of the Qwen4MoE `shared_gate_up` stack paired with
@@ -101,6 +105,11 @@ fn parse_records(family: &serde_json::Value) -> Result<Option<Vec<StackRecord>>>
         let bits = row["bits"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
         let codebook = row["codebook"].as_str().ok_or(BAD)?;
         let key = A8StackKey::new(input, widths, bits, codebook).ok_or(BAD)?;
+        let key = match row.get("planar") {
+            None | Some(serde_json::Value::Bool(false)) => key,
+            Some(serde_json::Value::Bool(true)) if stack != SHARED_GATE_UP_STACK => key.planar(),
+            _ => return Err(BAD),
+        };
         let admits_joined_act = admits_shared_gate_up_joined_act(stack, &key)?;
         if !seen_keys.insert(key.clone()) {
             return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record"));
@@ -175,7 +184,8 @@ fn validate([input, core, output]: [&ProgramSpec; 3], key: &A8StackKey, owner: u
         || core.geometry["output_widths"] != widths || core.geometry["prequant_input"].as_bool() != Some(true)
         || core.geometry["input_dtype"].as_str() != Some("bf16")
         || !numbers(core, &[("abi_version", 1), ("bits", key.bits), ("sharded_side", 1), ("rotation_count", 1)])
-        || !shape(output, &output_pointers(count), None) || output.geometry["widths"] != widths
+        || output.geometry.get("planar").map_or(Some(false), serde_json::Value::as_bool) != Some(key.planar)
+        || !shape(output, &output_pointers(count, key.planar), None) || output.geometry["widths"] != widths
         || output.geometry["output_dtype"].as_str() != Some("bf16") || !numbers(output, &[("features", n)]) {
         return Err(BAD);
     }
@@ -225,9 +235,9 @@ pub fn package_a8_stack_live(manifest: &dyn ProgramManifest, key: &A8StackKey, r
 
 /// One launch's device ranges. `payloads` and `svhs`: every matrix's own, in row order.
 #[derive(Debug, Clone, Copy)]
-pub struct A8StackBuffers<'b> {
+pub struct A8StackBuffers<'b, Output = Buffer> {
     pub input: Buffer, pub suh: Buffer, pub payloads: &'b [Buffer], pub svhs: &'b [Buffer],
-    pub scratch: Buffer, pub accumulator: Buffer, pub output: Buffer,
+    pub scratch: Buffer, pub accumulator: Buffer, pub output: Output,
 }
 
 struct A8StackLive<'a> {
@@ -244,6 +254,11 @@ pub struct A8Stack<'a> {
 }
 
 impl<'a> A8Stack<'a> {
+    /// Whether this deployment lists the requested geometry and layout.
+    pub fn listed(programs: &Programs<'_>, key: &A8StackKey) -> Result<bool> {
+        Ok(record(programs.family_metadata("dense_trellis_k6")?, key)?.is_some())
+    }
+
     /// Resolve the stack's programs on the caller's current device for steps of up to `rows` rows.
     pub fn load(programs: &'a Programs<'a>, key: A8StackKey, rows: usize) -> Result<Self> {
         let (names, owner) = record(programs.family_metadata("dense_trellis_k6")?, &key)?
@@ -254,7 +269,7 @@ impl<'a> A8Stack<'a> {
         let bind = |name: &str, pointers: &[String]| programs.program(name, &pointers.iter().map(String::as_str).collect::<Vec<_>>());
         let count = key.widths.len();
         Ok(Self { input: programs.program(input, A8_DECODE_INPUT)?, core: bind(core, &core_pointers(count))?,
-            output: bind(output, &output_pointers(count))?, live: None, max_rows, scratch, key,
+            output: bind(output, &output_pointers(count, key.planar))?, live: None, max_rows, scratch, key,
             ctas: programs.library().sm_count()?.checked_mul(4).and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
                 .ok_or(DenseTrellisError::Invalid("runtime SM count"))? })
     }
@@ -329,7 +344,7 @@ impl<'a> A8Stack<'a> {
         };
         let in_prog = programs.program(&in_live_name, &with_live_pointer(A8_DECODE_INPUT));
         let core_prog = bind(&core_live_name, with_live_ptr(core_pointers(count)));
-        let out_prog = bind(&out_live_name, with_live_ptr(output_pointers(count)));
+        let out_prog = bind(&out_live_name, with_live_ptr(output_pointers(count, self.key.planar)));
         match (in_prog, core_prog, out_prog) {
             (Ok(input), Ok(core), Ok(output)) => {
                 self.live = Some(A8StackLive { input, core, output });
@@ -344,19 +359,33 @@ impl<'a> A8Stack<'a> {
     }
 
     fn validate_launch_buffers(&self, rows: usize, b: A8StackBuffers<'_>) -> Result<Vec<Buffer>> {
-        // The kernels skip row counts above their compiled capacity without an error.
-        if rows == 0 || rows > self.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+        if self.key.planar { return Err(BAD); }
+        self.validate_ranges(rows, b, &[b.output], &[self.key.output])
+    }
+
+    fn validate_ranges<T>(&self, rows: usize, b: A8StackBuffers<'_, T>, outputs: &[Buffer], widths: &[usize]) -> Result<Vec<Buffer>> {
+        // The step header stores live_rows.saturating_sub(64) for stripe 2.
+        // Only a full 64-row first stripe may use that counter. Exact and live
+        // planar launches share this limit. Joined output is always one stripe.
+        let limit = if self.key.planar { a8_decode_max_bucket(self.max_rows) } else { self.max_rows };
+        if rows == 0 || rows > limit {
+            return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity"));
+        }
+        if outputs.len() != widths.len() { return Err(BAD); }
         let (k, n, count) = (self.key.input, self.key.output, self.key.widths.len());
         if b.payloads.len() != count || b.svhs.len() != count { return Err(DenseTrellisError::Invalid("stacked matrix count")); }
         // The key's constructor checked these products at the most rows a program may have.
         let mut items = vec![("input", b.input, rows * k * 2), ("suh", b.suh, k * 2), ("a8", b.scratch, self.scratch),
-            ("accumulator", b.accumulator, rows * n * 4), ("output", b.output, rows * n * 2)];
+            ("accumulator", b.accumulator, rows.min(self.max_rows) * n * 4)];
+        for (&output, &width) in outputs.iter().zip(widths) {
+            items.push(("output", output, rows * width * 2));
+        }
         for (((&payload, &svh), &width), &bytes) in b.payloads.iter().zip(b.svhs).zip(&self.key.widths).zip(&self.key.payloads) {
             items.extend([("payload", payload, bytes), ("svh", svh, width * 2)]);
         }
         buffers("stacked INT8 decode", &items)?;
         // Only the written ranges may not overlap anything: matrices may share their signs.
-        for written in 2..5 {
+        for written in 2..4 + outputs.len() {
             for (other, item) in items.iter().enumerate() {
                 if other != written { disjoint(&[items[written].1, item.1])?; }
             }
@@ -393,6 +422,47 @@ impl<'a> A8Stack<'a> {
             }
             self.core.launch(&core, &scalars, stream)?;
             self.output.launch(&output, &scalars, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Write separate contiguous BF16 planes, reusing the same scratch for both 64-row stripes.
+    /// Validate every operand across the entire step before submitting the first stripe.
+    pub fn launch_planar(
+        &self,
+        rows: usize,
+        b: A8StackBuffers<'_, &[Buffer]>,
+        header: Option<crate::DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if !self.key.planar { return Err(BAD); }
+        let ranges = self.validate_ranges(rows, b, b.output, &self.key.widths)?;
+        let (input, core, output) = if let Some(h) = header {
+            validate_step_header("planar INT8 decode", h, b.input.device_id, &ranges)?;
+            let live = self.live.as_ref().ok_or(BAD)?;
+            (&live.input, &live.core, &live.output)
+        } else {
+            (&self.input, &self.core, &self.output)
+        };
+        for first in (0..rows).step_by(self.max_rows) {
+            let count = self.max_rows.min(rows - first);
+            let scalars = [Scalar::I32(count as i32), Scalar::I32(self.ctas)];
+            let live = header.map(|h| (if first == 0 { h.live_rows_ptr() } else { h.stripe2_live_rows_ptr() }).cast_mut().cast());
+            let x = b.input.ptr.wrapping_byte_add(first * self.key.input * 2);
+            let ingress = [x, b.suh.ptr, b.scratch.ptr].into_iter().chain(live).collect::<Vec<_>>();
+            let multiply = b.payloads.iter().map(|p| p.ptr)
+                .chain([b.scratch.ptr, b.accumulator.ptr]).chain(live).collect::<Vec<_>>();
+            let planes = b.output.iter().zip(&self.key.widths)
+                .map(|(out, w)| out.ptr.wrapping_byte_add(first * w * 2));
+            let egress = [b.accumulator.ptr].into_iter().chain(b.svhs.iter().map(|s| s.ptr))
+                .chain(planes).chain(live).collect::<Vec<_>>();
+            // SAFETY: full input and plane ranges, scratch, header and disjointness checked above.
+            // The stream retires each stripe before reusing its counters and accumulator.
+            unsafe {
+                input.launch(&ingress, &scalars, stream)?;
+                core.launch(&multiply, &scalars, stream)?;
+                output.launch(&egress, &scalars, stream)?;
+            }
         }
         Ok(())
     }
@@ -483,14 +553,14 @@ mod tests {
             "rotation_count": 1, "input_dtype": "bf16", "prequant_input": true, "counter_owner": counters,
             "output_widths": key.widths}).as_object().unwrap().clone());
         json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [], "a8_decode_stacks": [{
-                "stack": "s", "input_features": k, "output_widths": key.widths, "bits": key.bits, "codebook": key.codebook,
+                "stack": "s", "planar": key.planar, "input_features": k, "output_widths": key.widths, "bits": key.bits, "codebook": key.codebook,
                 "input_program": "in", "input_owner": owner, "core_program": "core", "output_program": "out"}]}},
             "programs": [
                 entry("in", A8_DECODE_INPUT.iter().map(|p| p.to_string()).collect(),
                     json!({"scratch": fitq_a8_decode_scratch_bytes(64, k, owner).unwrap()}), int8(owner)),
                 entry("core", core_pointers(count),
                     json!({"scratch": fitq_a8_decode_core_scratch_bytes(64, k, n, counters).unwrap()}), core),
-                entry("out", output_pointers(count), json!({}), json!({"features": n, "widths": key.widths, "output_dtype": "bf16"}))]})
+                entry("out", output_pointers(count, key.planar), json!({}), json!({"features": n, "widths": key.widths, "planar": key.planar, "output_dtype": "bf16"}))]})
     }
 
     #[test]
@@ -504,6 +574,14 @@ mod tests {
             assert_eq!(bundle.programs, ["in", "core", "out"].map(|n| format!("dense_trellis_k6_{n}")));
         }
         let ok = manifest(&key, 8192);
+        // A record cannot opt a joined consumer into a different output ABI.
+        let mut planar = ok.clone();
+        let record = &mut planar["families"]["dense_trellis_k6"]["a8_decode_stacks"][0];
+        record["planar"] = json!(true);
+        assert_eq!(package_a8_stack(&planar, &key, 64).unwrap(), None);
+        assert!(package_a8_stack(&planar, &key.clone().planar(), 64).is_err());
+        planar["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["stack"] = json!(SHARED_GATE_UP_STACK);
+        assert!(package_a8_stack(&planar, &key, 64).is_err());
         assert!(package_a8_stack(&ok, &key, 65).is_err() && package_a8_stack(&ok, &key, 0).is_err());
         for other in [A8StackKey::new(2048, vec![512, 640], 6, "fitq_q4k6").unwrap(), A8StackKey::new(2048, vec![512, 512], 8, "fitq_plain8").unwrap()] {
             assert_eq!(package_a8_stack(&ok, &other, 64).unwrap(), None, "another stack");
@@ -780,6 +858,7 @@ mod tests {
         for (k_stack, owner) in [
             (A8StackKey::new(2048, vec![512, 512], 6, "fitq_q4k6").unwrap(), 8192usize),
             (A8StackKey::new(2048, vec![8192, 512, 512, 640], 6, "fitq_q4k6").unwrap(), 9856usize),
+            (A8StackKey::new(2048, vec![2048, 128, 128, 2048], 6, "fitq_q4k6").unwrap().planar(), 4352),
         ] {
             let exact_m = manifest(&k_stack, owner);
             // Absent all 3 live twins -> Ok(None).
@@ -853,6 +932,60 @@ mod tests {
             };
             let hdr_buf = buf(16);
             let header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+            if k_stack.planar {
+                let outputs: Vec<_> = k_stack.widths.iter().map(|w| buf(128 * w * 2)).collect();
+                let planes = A8StackBuffers {
+                    input: buf(128 * k_stack.input * 2), output: outputs.as_slice(), suh: b.suh,
+                    payloads: b.payloads, svhs: b.svhs, scratch: b.scratch, accumulator: b.accumulator,
+                };
+                let mut partial = crate::DecodeStepHeader::new(71, 96, false).unwrap();
+                assert_eq!(partial.stripe2_live_rows, 7);
+                let partial_ref = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                    ptr: std::ptr::from_mut(&mut partial).cast(), ..hdr_buf
+                }).unwrap();
+                for rows in [1, 64, 65, 96, 128] {
+                    let hdr = if rows == 96 { partial_ref } else { header };
+                    for step in [None, Some(hdr)] {
+                        fixture.record_program_launches(&library).unwrap();
+                        stack.launch_planar(rows, planes, step, std::ptr::null_mut()).unwrap();
+                        let launches = fixture.program_launches(&library).unwrap();
+                        assert_eq!(launches.len(), 3 * rows.div_ceil(64));
+                        for (stripe, group) in launches.chunks_exact(3).enumerate() {
+                            let first = stripe * 64;
+                            assert_eq!(group[0].ptrs[0], planes.input.ptr as usize + first * k_stack.input * 2);
+                            for (i, (out, width)) in outputs.iter().zip(&k_stack.widths).enumerate() {
+                                assert_eq!(group[2].ptrs[5 + i], out.ptr as usize + first * width * 2);
+                            }
+                            for launch in group {
+                                assert_eq!(launch.scalars[0], (rows - first).min(64) as u64);
+                                if let Some(h) = step {
+                                    let count = if stripe == 0 { h.live_rows_ptr() } else { h.stripe2_live_rows_ptr() };
+                                    assert_eq!(*launch.ptrs.last().unwrap(), count as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+                fixture.record_program_launches(&library).unwrap();
+                assert!(stack.launch(64, b, std::ptr::null_mut()).is_err());
+                for (capacity, rows) in [(64, 0), (64, 129), (32, 33), (32, 64)] {
+                    stack.max_rows = capacity;
+                    for step in [None, Some(header)] {
+                        assert!(matches!(stack.launch_planar(rows, planes, step, std::ptr::null_mut()),
+                            Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity"))));
+                    }
+                }
+                stack.max_rows = 64;
+                let mut bad = outputs.clone();
+                bad[1] = bad[0];
+                for invalid in [bad.as_slice(), &outputs[..3]] {
+                    let invalid = A8StackBuffers { output: invalid, ..planes };
+                    assert!(stack.launch_planar(96, invalid, Some(header), std::ptr::null_mut()).is_err());
+                }
+                assert!(fixture.program_launches(&library).unwrap().is_empty());
+                continue;
+            }
 
             // Unbound stack_exact fails closed with zero launches.
             fixture.record_program_launches(&library).unwrap();

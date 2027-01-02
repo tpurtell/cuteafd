@@ -589,10 +589,13 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     dense.add_fitq_a8_decode(work := [], {"row_policies": [dict(row) for row in header["row_policies"]]},
                              families, live_families=("glimmer",))
     live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
-    # Ten matrices and five distinct input widths per code, including the default fq6.
-    assert len(live) == 15 * (2 + len(needs["glimmer"]["codes"]))
-    assert set(live) == {"dense_trellis_k6_" + row[key] + "_live" for row in header["row_policies"]
-                         if row["shape"].startswith("glimmer_") for key in ("a8_decode_input", "a8_decode_program")}
+    # Each code adds ten matrices, five input widths and two stack input/core pairs. Outputs are shared.
+    assert len(live) == 19 * (2 + len(needs["glimmer"]["codes"])) + 2
+    expected = {row[key] for row in header["row_policies"] if row["shape"].startswith("glimmer_")
+                for key in ("a8_decode_input", "a8_decode_program")}
+    expected.update(stack[key] for stack in header["a8_decode_stacks"] if stack.get("planar")
+                    for key in ("input_program", "core_program", "output_program"))
+    assert set(live) == {"dense_trellis_k6_" + name + "_live" for name in expected}
     existing = {p["name"] for p in programs}
     programs += [{"family": "dense_trellis_k6", "name": name} for name in live if name not in existing]
     idx_with_live = _unique_name_index(programs)

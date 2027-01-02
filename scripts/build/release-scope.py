@@ -1084,6 +1084,11 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
     # Only Muse-Glimmer's bucketed decode graphs run live twins of them.
     if prefix == 'glimmer' and any(name.startswith('dense_trellis_k6_trellis_glimmer_') and name.endswith('_live') for name in names):
+        for stack in stacks:
+            require(stack.get('planar') is True, 'PROGRAMS.json missing Glimmer planar attention output')
+            for key in ('input_program', 'core_program', 'output_program'):
+                require('dense_trellis_k6_' + stack[key] + '_live' in names,
+                        'PROGRAMS.json missing glimmer FITQ dense INT8 decode live twin')
         for row in policies:
             for key in ('a8_decode_input', 'a8_decode_program'):
                 require('dense_trellis_k6_' + row[key] + '_live' in names,
