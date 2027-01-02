@@ -38,6 +38,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -3864,6 +3865,9 @@ def load_and_validate_plan_in(
     max_age_minutes: float = DEFAULT_PLAN_MAX_AGE_MINUTES,
     cleanup_class: str = 'scraps',
     approved_runs: list[str] | None = None,
+    approved_by: str | None = None,
+    approval_item: str | None = None,
+    older_than_hours: float | None = None,
     no_kache: bool = False,
     allow_busy: bool = False,
 ) -> dict[str, dict]:
@@ -3923,6 +3927,39 @@ def load_and_validate_plan_in(
             raise ConfigError(
                 f'--plan-in approved_runs mismatch: plan covers {plan_runs!r} '
                 f'but --apply requested {req_runs!r} ({plan_path})'
+            )
+        try:
+            plan_who, plan_item, _ = host_agent.normalize_approval_provenance(
+                data.get('approved_by'), data.get('approval_item'),
+            )
+            req_who, req_item, _ = host_agent.normalize_approval_provenance(
+                approved_by, approval_item,
+            )
+        except ValueError as error:
+            raise ConfigError(f'--plan-in invalid approval provenance for --class logit-dumps: {error}') from error
+        if plan_who != req_who:
+            raise ConfigError(
+                f'--plan-in approved_by mismatch: plan recorded {plan_who!r} '
+                f'but --apply requested {req_who!r} ({plan_path})'
+            )
+        if plan_item != req_item:
+            raise ConfigError(
+                f'--plan-in approval_item mismatch: plan recorded {plan_item!r} '
+                f'but --apply requested {req_item!r} ({plan_path})'
+            )
+        raw_plan_older = data.get('older_than_hours')
+        if isinstance(raw_plan_older, bool) or not isinstance(raw_plan_older, (int, float)) or not math.isfinite(float(raw_plan_older)):
+            raise ConfigError(f'--plan-in missing or invalid older_than_hours for --class logit-dumps ({plan_path})')
+        plan_older = float(raw_plan_older)
+        if plan_older < host_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:
+            raise ConfigError(
+                f'--plan-in older_than_hours {plan_older:g}h is below minimum '
+                f'{host_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:g}h for --class logit-dumps ({plan_path})'
+            )
+        if older_than_hours is not None and not math.isclose(plan_older, float(older_than_hours), rel_tol=0.0, abs_tol=1e-6):
+            raise ConfigError(
+                f'--plan-in older_than_hours mismatch: plan used {plan_older:g}h '
+                f'but --apply requested {float(older_than_hours):g}h ({plan_path})'
             )
 
     raw_ts = data.get('generated_at_utc')
@@ -4590,23 +4627,31 @@ def _append_host_audit_fsync(
     session_id: str | None = None,
     cleanup_class: str = 'scraps',
     allow_busy: bool = False,
+    approved_by: str | None = None,
+    approval_item: str | None = None,
 ) -> None:
     """Immediately append + fsync one host's apply audit rows on the coordinator (B1)."""
     if not cache_root.is_dir():
         return
     audit_file = cache_root / host_agent.AUDIT_LOG_FILE
     session_fields = {'session': session_id, 'session_id': session_id} if session_id is not None else {}
+    approval_fields = (
+        {'approved_by': approved_by, 'approval_item': approval_item}
+        if cleanup_class == 'logit-dumps' and approved_by and approval_item
+        else {}
+    )
     rows: list[dict] = []
     # Remote hosts wrote intent+result on their own disk; mirror their host_audit_rows onto coordinator too.
     if not is_local:
         for hrow in (host_res.get('host_audit_rows') or ()):
             if isinstance(hrow, dict):
-                rows.append({**session_fields, **hrow} if session_fields else hrow)
+                rows.append({**session_fields, **approval_fields, **hrow} if (session_fields or approval_fields) else hrow)
     for item in (host_res.get('removed') or ()):
         rows.append({
             'timestamp_utc': ts,
             'run_id': run_id,
             **session_fields,
+            **approval_fields,
             'event': 'gc.remove',
             'actor': actor,
             'actor_source': actor_source,
@@ -4623,6 +4668,7 @@ def _append_host_audit_fsync(
         'timestamp_utc': host_agent.utc_stamp(),
         'run_id': run_id,
         **session_fields,
+        **approval_fields,
         'event': (
             'gc.host_apply_timeout'
             if host_res.get('status') == 'apply_timeout_deletions_unknown'
@@ -4692,8 +4738,13 @@ def _append_apply_summary_log(cache_root: Path, report: dict) -> None:
     totals = report['totals']
     sess = f" session={report['session']}" if report.get('session') else ''
     allow_busy_tok = ' allow_busy=true' if report.get('allow_busy') else ''
+    prov_tok = (
+        f" approved_by={report['approved_by']} approval_item={report['approval_item']}"
+        if report.get('approved_by') and report.get('approval_item')
+        else ''
+    )
     summary = (
-        f"{ts} multihost-apply actor={actor}{sess} class={report.get('cleanup_class', 'scraps')}{allow_busy_tok} "
+        f"{ts} multihost-apply actor={actor}{sess} class={report.get('cleanup_class', 'scraps')}{allow_busy_tok}{prov_tok} "
         f"hosts={','.join(report['hosts_requested'])} "
         f"removed_containers={totals['removed_containers']} removed_paths={totals['removed_paths']} "
         f"removed_build_caches={totals.get('removed_build_caches', 0)} "
@@ -4723,6 +4774,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     )
     if report.get('plan_in'):
         lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
+    if report.get('approved_by') or report.get('approval_item'):
+        lines.append(
+            f"Approval: approved_by={report.get('approved_by') or '?'} | "
+            f"approval_item={report.get('approval_item') or '?'}"
+        )
     if report.get('approved_runs'):
         lines.append(f"Approved runs (--approved-run): {', '.join(report['approved_runs'])}")
     liveness_info = report.get('liveness') or {}
@@ -4804,6 +4860,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             lines.append(f"  WARNING: {w}")
 
         if report['mode'] == 'plan':
+            if report.get('cleanup_class') == 'logit-dumps':
+                lines.append(
+                    '  Note: only matched raw logit dump binaries are eligible; other files in approved runs '
+                    '(tokens.bin, rows.json, JSON, logs, notes, scripts, unlisted files) stay untouched.'
+                )
             dk_plan_str = (
                 f" docker_images={t.get('reclaimable_docker_images', 0)}"
                 if (report.get('cleanup_class') in ('docker', 'all') or t.get('reclaimable_docker_images', 0))
@@ -4820,6 +4881,71 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                 f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']}{dk_plan_str} "
                 f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}"
             )
+            if report.get('cleanup_class') == 'logit-dumps':
+                folder_stats: dict[str, dict] = {}
+                for item in h.get('candidates', ()):
+                    rel_p = str(item.get('rel') or item.get('target') or '')
+                    folder = posixpath.dirname(rel_p) or rel_p
+                    fs = folder_stats.setdefault(folder, {'rc': 0, 'rb': 0, 'kc': 0, 'kb': 0, 'kr': set()})
+                    fs['rc'] += 1
+                    fs['rb'] += int(item.get('bytes', 0))
+                for item in h.get('kept', ()):
+                    rel_p = str(item.get('rel') or item.get('target') or '')
+                    folder = rel_p if item.get('kind') == 'work_data_logit_dump_run' else (posixpath.dirname(rel_p) or rel_p)
+                    fs = folder_stats.setdefault(folder, {'rc': 0, 'rb': 0, 'kc': 0, 'kb': 0, 'kr': set()})
+                    fs['kc'] += 1
+                    fs['kb'] += int(item.get('bytes', 0))
+                    for r in (item.get('reasons') or ()):
+                        fs['kr'].add(r)
+                non_dump = h.get('non_dump_file_counts') or {}
+                if folder_stats:
+                    if len(folder_stats) > 20:
+                        grouped_fs: dict[str, dict] = {}
+                        by_parent: dict[str, list[tuple[str, dict]]] = {}
+                        for fld, fs in sorted(folder_stats.items()):
+                            by_parent.setdefault(posixpath.dirname(fld) or fld, []).append((fld, fs))
+                        for parent_f, items_f in sorted(by_parent.items()):
+                            if len(items_f) > 4:
+                                agg = {'rc': 0, 'rb': 0, 'kc': 0, 'kb': 0, 'kr': set()}
+                                for _f, fs in items_f:
+                                    agg['rc'] += fs['rc']
+                                    agg['rb'] += fs['rb']
+                                    agg['kc'] += fs['kc']
+                                    agg['kb'] += fs['kb']
+                                    agg['kr'].update(fs['kr'])
+                                grouped_fs[f'{parent_f}/* ({len(items_f)} subdirs)'] = agg
+                            else:
+                                for f_one, fs in items_f:
+                                    grouped_fs[f_one] = fs
+                        folder_stats = grouped_fs
+                    lines.append('  per-folder summary:')
+                    for folder in sorted(folder_stats):
+                        fs = folder_stats[folder]
+                        kr_list = sorted(fs['kr'])
+                        kr_str = (
+                            f" [reasons: {'; '.join(kr_list[:4])}"
+                            + (f' (+{len(kr_list) - 4} more)' if len(kr_list) > 4 else '')
+                            + ']'
+                            if kr_list else ''
+                        )
+                        lines.append(
+                            f"    {folder}: reclaimable={fs['rc']} ({_gib(fs['rb'])}), "
+                            f"kept={fs['kc']} ({_gib(fs['kb'])}){kr_str}"
+                        )
+                if non_dump:
+                    stay_parts = [f"{r}={cnt}" for r, cnt in sorted(non_dump.items())]
+                    lines.append(f"  other non-dump files staying untouched: {', '.join(stay_parts)}")
+                plan_hints = h.get('plan_hints') or {}
+                if any(plan_hints.values()):
+                    lines.append('  plan hints for approver (informational; verify before --apply):')
+                    for run_rel, hlist in sorted(plan_hints.items()):
+                        if not hlist:
+                            continue
+                        lines.append(f'    [{run_rel}]')
+                        for hint in hlist[:15]:
+                            lines.append(f'      - {hint}')
+                        if len(hlist) > 15:
+                            lines.append(f'      ... and {len(hlist) - 15} more hints (see JSON plan)')
             for item in h.get('candidates', ()):
                 if item['kind'] == 'wip_container':
                     lines.append(
@@ -4911,14 +5037,17 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         notable.append(k)
                 summary_str = ', '.join(f'{k}={v}' for k, v in sorted(reason_counts.items()))
                 lines.append(f"  kept breakdown ({len(kept_items)} items): {summary_str}")
-                for k in notable[:25]:
-                    kb = int(k.get('bytes', 0))
-                    sz_str = f'{_gib(kb):>10}  ' if kb > 0 else ''
-                    lines.append(
-                        f"    [PROTECTED] {k['kind']:21} {sz_str}{k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
-                    )
-                if len(notable) > 25:
-                    lines.append(f"    ... and {len(notable) - 25} more protected items (pass --verbose for full list)")
+                if report.get('cleanup_class') == 'logit-dumps' and report['mode'] == 'plan':
+                    lines.append('    (see per-folder summary above; pass --verbose for per-file kept listing)')
+                else:
+                    for k in notable[:25]:
+                        kb = int(k.get('bytes', 0))
+                        sz_str = f'{_gib(kb):>10}  ' if kb > 0 else ''
+                        lines.append(
+                            f"    [PROTECTED] {k['kind']:21} {sz_str}{k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
+                        )
+                    if len(notable) > 25:
+                        lines.append(f"    ... and {len(notable) - 25} more protected items (pass --verbose for full list)")
 
     gt = report['totals']
     lines.append('')
@@ -5022,6 +5151,8 @@ def run_multihost_gc(
     actor: str | None = None,
     cleanup_class: str = 'scraps',
     approved_runs: Iterable[str] | None = None,
+    approved_by: str | None = None,
+    approval_item: str | None = None,
     no_kache: bool = False,
     allow_busy: bool = False,
     session_id: str | None = None,
@@ -5076,13 +5207,25 @@ def run_multihost_gc(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
         )
     normalized_approved_runs: list[str] = []
+    norm_approved_by: str | None = None
+    norm_approval_item: str | None = None
     if cleanup_class == 'logit-dumps':
+        if older_than_hours < host_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:
+            raise ConfigError(
+                f'--class logit-dumps requires --older-than-hours >= '
+                f'{host_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:g}h (got {older_than_hours:g}h)'
+            )
         try:
             normalized_approved_runs = host_agent.normalize_approved_logit_runs(approved_runs)
+            norm_approved_by, norm_approval_item, _ = host_agent.normalize_approval_provenance(
+                approved_by, approval_item,
+            )
         except ValueError as error:
             raise ConfigError(str(error)) from error
-    elif approved_runs:
-        raise ConfigError('--approved-run / --approved-runs-file require --class logit-dumps')
+    elif approved_runs or approved_by is not None or approval_item is not None:
+        raise ConfigError(
+            '--approved-run, --approved-runs-file, --approved-by, and --approval-item require --class logit-dumps'
+        )
     if apply and cleanup_class in ('build-caches', 'docker', 'logit-dumps', 'all') and plan_in is None:
         raise ConfigError(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
@@ -5201,6 +5344,8 @@ def run_multihost_gc(
         }
         if cleanup_class == 'logit-dumps':
             report['approved_runs'] = list(normalized_approved_runs)
+            report['approved_by'] = norm_approved_by
+            report['approval_item'] = norm_approval_item
             if not apply:
                 report['plan_sha256'] = _plan_content_sha256(report)
 
@@ -5257,6 +5402,9 @@ def run_multihost_gc(
             max_age_minutes=plan_max_age_minutes,
             cleanup_class=cleanup_class,
             approved_runs=normalized_approved_runs if cleanup_class == 'logit-dumps' else None,
+            approved_by=norm_approved_by if cleanup_class == 'logit-dumps' else None,
+            approval_item=norm_approval_item if cleanup_class == 'logit-dumps' else None,
+            older_than_hours=older_than_hours if cleanup_class == 'logit-dumps' else None,
             no_kache=no_kache,
             allow_busy=allow_busy,
         )
@@ -5290,13 +5438,8 @@ def run_multihost_gc(
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
     liveness = load_full_liveness()
     if cleanup_class == 'logit-dumps':
-        # Load & verify all 8 SQLite evidence tables ONLY for --class logit-dumps (never breaks scraps/other classes).
-        host_agent.load_logit_dump_evidence(
-            db_path,
-            normalized_approved_runs,
-            inventory.state_dir / 'work' / 'data',
-            coordinator_host=inventory.coordinator_host,
-        )
+        # Verify all 8 SQLite evidence tables ONLY for --class logit-dumps (never breaks scraps/other classes).
+        host_agent.validate_logit_dump_db_schema(db_path)
 
     def _skipped_logit_dumps_remote_host_report(spec: HostSpec) -> dict:
         return {
@@ -5511,6 +5654,7 @@ def run_multihost_gc(
         approved_image_tags=None,
         approved_docker_build_cache=None,
         expected_cache_root=None,
+        ignore_ticket_seqs=None,
     ) -> dict:
         refs = list(cur_liveness.global_active_refs) + list(cur_liveness.active_refs_by_host.get(spec.name, ()))
         for inst in sorted(recent_wip_instances | active_wip_instances):
@@ -5641,6 +5785,10 @@ def run_multihost_gc(
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
             'approved_logit_runs': list(normalized_approved_runs) if cleanup_class == 'logit-dumps' else None,
+            'approved_by': norm_approved_by if cleanup_class == 'logit-dumps' else None,
+            'approval_item': norm_approval_item if cleanup_class == 'logit-dumps' else None,
+            'ignore_job_ids': sorted(own_job_ids) if cleanup_class == 'logit-dumps' else [],
+            'ignore_ticket_seqs': sorted(ignore_ticket_seqs) if (cleanup_class == 'logit-dumps' and ignore_ticket_seqs) else [],
             'approved_file_fingerprints': approved_file_fingerprints or {},
             'plan_in_sha256': plan_in_sha256 or '',
             'peerswarm_db_path': str(db_path.resolve()) if cleanup_class == 'logit-dumps' else None,
@@ -5751,7 +5899,7 @@ def run_multihost_gc(
                     if post_excl:
                         results.append((idx, _skipped_exclusive_host_report(spec, post_excl)))
                         continue
-                    payload = build_host_payload(spec, 'plan', post_liv)
+                    payload = build_host_payload(spec, 'plan', post_liv, ignore_ticket_seqs=own_seq)
                     if spec.is_local:
                         res = exec_local(payload, plan_timeout)
                     else:
@@ -5866,6 +6014,7 @@ def run_multihost_gc(
                 approved_image_tags=approved_image_tags,
                 approved_docker_build_cache=approved_docker_build_cache,
                 expected_cache_root=expected_cr,
+                ignore_ticket_seqs=({lease_info['ticket_seq']} if lease_info.get('ticket_seq') is not None else None),
             )
             if not json_output:
                 dk_log = (
@@ -5892,7 +6041,7 @@ def run_multihost_gc(
                 cache_root, apply_res, ts=now_iso, run_id=run_id,
                 actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
                 session_id=validated_session, cleanup_class=cleanup_class,
-                allow_busy=allow_busy,
+                allow_busy=allow_busy, approved_by=norm_approved_by, approval_item=norm_approval_item,
             )
             completed_hosts.append(spec.name)
 

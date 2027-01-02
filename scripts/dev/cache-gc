@@ -9,6 +9,7 @@ Multi-host / reviewed plan-apply mode (defaults to read-only --plan; deletes ONL
   scripts/dev/cache-gc --hosts <csv|all|build-hosts|build-seeds|sparks|local> [--plan|--apply]
                        [--class <scraps|build-caches|docker|logit-dumps|all>] [--no-kache] [--allow-busy] [--session ID]
                        [--approved-run RELPATH ...] [--approved-runs-file FILE]
+                       [--approved-by WHO --approval-item ITEM]
                        [--plan-out FILE] [--plan-in FILE [--plan-max-age-minutes 60]]
                        [--actor PEER] [--older-than-hours H | --older-than-days D]
                        [--keep-newest N] [--apply-timeout SECS] [--json] [--verbose]
@@ -73,7 +74,7 @@ def main(argv=None):
                         help='cleanup scope in multi-host mode: scraps (default; never touches kache/build caches, Docker images, or logit dumps), '
                              'build-caches (opt-in kache eviction + idle sccache/jit/cargo-home/export-cache), '
                              'docker (opt-in >=48h unused stale/dangling Docker images + docker builder prune), '
-                             'logit-dumps (opt-in local coordinator raw binary logit dump pruner for explicit --approved-run folders under work/data/; never included in default or all; remote hosts are not scanned), '
+                             'logit-dumps (opt-in local coordinator raw binary logit dump pruner for explicit --approved-run folders under work/data/; requires --approved-by and --approval-item; min TTL 24h, default 72h; refreshes live DB/jobs/containers/locks before each run and at least every 15s from refresh start plus checks KEEP markers, open FDs, and exclusive flock right before each unlink; never included in default or all; remote hosts are not scanned), '
                              'or all (runs scraps BEFORE build-caches and docker; never includes logit-dumps)')
     parser.add_argument('--approved-run', action='append', default=None, metavar='RELPATH',
                         help='owner-approved run folder relative to peerswarm.state/work/data/ '
@@ -81,6 +82,10 @@ def main(argv=None):
     parser.add_argument('--approved-runs-file', type=Path, default=None, metavar='FILE',
                         help='file listing owner-approved run folders relative to peerswarm.state/work/data/, '
                              'one per line (# comments ignored; requires --class logit-dumps)')
+    parser.add_argument('--approved-by', type=str, default=None, metavar='WHO',
+                        help='who approved deleting the named logit-dump run(s) (required for --class logit-dumps; recorded in plan and audit log)')
+    parser.add_argument('--approval-item', type=str, default=None, metavar='ITEM',
+                        help='PeerSwarm item/ticket recording the logit-dump cleanup approval (required for --class logit-dumps; recorded in plan and audit log)')
     parser.add_argument('--no-kache', action='store_true',
                         help='when --class build-caches|all is set, skip kache eviction on this invocation '
                              '(used by Mission Control on raptor where native peerswarm gc --kinds kache runs last)')
@@ -178,6 +183,8 @@ def main(argv=None):
         args.cleanup_class is not None,
         args.approved_run is not None,
         args.approved_runs_file is not None,
+        args.approved_by is not None,
+        args.approval_item is not None,
         args.no_kache,
         args.allow_busy,
         args.session_id is not None,
@@ -211,6 +218,8 @@ def main(argv=None):
             )
         effective_class = args.cleanup_class or 'scraps'
         approved_runs_list: list[str] | None = None
+        approved_by_val: str | None = None
+        approval_item_val: str | None = None
         if effective_class == 'logit-dumps':
             raw_approved: list[str] = list(args.approved_run or ())
             if args.approved_runs_file is not None:
@@ -225,10 +234,18 @@ def main(argv=None):
                 )
             try:
                 approved_runs_list = _agent.normalize_approved_logit_runs(raw_approved)
+                approved_by_val, approval_item_val, _ = _agent.normalize_approval_provenance(
+                    args.approved_by, args.approval_item,
+                )
             except ValueError as error:
                 parser.error(str(error))
-        elif args.approved_run is not None or args.approved_runs_file is not None:
-            parser.error('--approved-run and --approved-runs-file require --class logit-dumps')
+        elif (
+            args.approved_run is not None
+            or args.approved_runs_file is not None
+            or args.approved_by is not None
+            or args.approval_item is not None
+        ):
+            parser.error('--approved-run, --approved-runs-file, --approved-by, and --approval-item require --class logit-dumps')
         if args.apply and effective_class in ('build-caches', 'docker', 'logit-dumps', 'all') and args.plan_in is None:
             parser.error(
                 f'--apply with --class {effective_class} requires --plan-in FILE '
@@ -250,6 +267,11 @@ def main(argv=None):
             or not math.isfinite(older_hours * 3600.0)
         ):
             parser.error('idle age threshold must be finite and positive')
+        if effective_class == 'logit-dumps' and older_hours < _agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:
+            parser.error(
+                f'--class logit-dumps requires idle age >= {_agent.LOGIT_DUMP_MIN_OLDER_THAN_HOURS:g}h '
+                f'(got {older_hours:g}h; default {_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS:g}h)'
+            )
 
         hosts_spec = 'all' if args.all_build_hosts else (args.hosts if args.hosts is not None else 'local')
         swarm_root = cuteafd_paths.swarm_root(_REPO_ROOT) or _REPO_ROOT
@@ -270,6 +292,8 @@ def main(argv=None):
                 actor=args.actor,
                 cleanup_class=effective_class,
                 approved_runs=approved_runs_list,
+                approved_by=approved_by_val,
+                approval_item=approval_item_val,
                 no_kache=args.no_kache,
                 allow_busy=args.allow_busy,
                 session_id=args.session_id,
