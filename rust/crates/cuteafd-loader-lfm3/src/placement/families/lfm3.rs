@@ -331,7 +331,7 @@ fn solve_inner(
             &drafter.snapshot, &drafter.config, drafter.representation, &drafter.layout, &drafter.weights)?;
         components.extend(charge.components(world, maximum)?);
         let eager = std::env::var("CUDA_MODULE_LOADING").is_ok_and(|mode| mode.eq_ignore_ascii_case("eager"));
-        components.extend(draft_blas(maximum, eager)?);
+        components.extend(draft_blas(maximum, eager));
         // A speculative step records its rows' gated inputs here until the accepted ones are committed.
         allocs.push(p::Allocation::buffer("lfm3.r0.conv-replay", gpu, draft::conv_replay_bytes(&cfg, s.head_rows) as u64,
             life, Category::Workspace, "convolution replay of a speculative step"));
@@ -429,45 +429,42 @@ fn solve_inner(
     Ok(plan)
 }
 
-fn draft_blas(maximum: u64, eager: bool) -> Result<Vec<p::Component>, p::Refusal> {
-    // The target is CuTe-only. DFlash2 borrows its tied BF16 embedding but
-    // opens a cuBLAS GEMM handle while preparing the vocabulary workspace.
-    // The workspace itself is already in GqaDraftCharge.
-    let gpu = p::Location::coordinator(0);
-    let lifetime = p::Lifetime { first: p::Phase::DraftLoad, last: p::Phase::Growth };
-    let blas = p::serving::BlasOwners {
-        name: "LFM3 DFlash2 vocabulary".into(),
-        process: "coordinator".into(),
-        thread: "lfm3/blas/serve".into(),
-        location: gpu,
-        gemm: true,
-        lt: false,
-        lifetime,
-        activation: p::Activation::always(),
-    };
-    let mut components = p::serving::blas_components("sm_120", &[blas], maximum, p::PhaseOrder::TARGET_THEN_DRAFT)?;
-    if eager {
+fn draft_blas(maximum: u64, eager: bool) -> Vec<p::Component> {
+    use p::serving::{CUBLAS_HANDLE_OWNER, SM120_BLAS_HANDLE_BYTES, SM120_BLAS_INIT_BYTES, SM120_EAGER_BLAS_EXTRA_BYTES};
+    // The CuTe target never opens cuBLAS. DFlash2 borrows its tied BF16
+    // embedding, but prepares a GEMM handle beside GqaDraftCharge's scratch.
+    // SM120 driver 13.2 (#440): creating that handle after the selected
+    // modules added exactly 64 MiB in LAZY, including initialization.
+    let mut components = Vec::new();
+    let mut charge = |bytes, source| {
         components.push(p::Component {
             activation: p::Activation::always(),
-            bytes: p::ByteCurve::fixed(p::serving::SM120_EAGER_BLAS_EXTRA_BYTES, maximum),
+            bytes: p::ByteCurve::fixed(bytes, maximum),
             kind: p::ComponentKind::PhysicalAllowance(p::Allowance {
-                location: gpu,
-                bytes: p::serving::SM120_EAGER_BLAS_EXTRA_BYTES,
-                lifetime,
-                source: "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)".into(),
+                location: p::Location::coordinator(0),
+                bytes,
+                lifetime: p::Lifetime { first: p::Phase::DraftLoad, last: p::Phase::Growth },
+                source,
                 assumed: false,
             }),
         });
+    };
+    charge(SM120_BLAS_HANDLE_BYTES, format!("{CUBLAS_HANDLE_OWNER}: lfm3/blas/serve"));
+    if eager {
+        // Eager loading also brings library modules and first-use kernels
+        // into the process. Use the shared SM120 initialization forecast.
+        charge(SM120_BLAS_INIT_BYTES + SM120_EAGER_BLAS_EXTRA_BYTES,
+            "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)".into());
     }
-    Ok(components)
+    components
 }
 
 #[test]
-fn draft_blas_begins_at_draft_load_and_counts_eager_modules_once() -> Result<()> {
+fn draft_blas_begins_at_draft_load_and_counts_eager_modules_once() {
     use p::serving::{SM120_BLAS_HANDLE_BYTES, SM120_BLAS_INIT_BYTES, SM120_EAGER_BLAS_EXTRA_BYTES};
     let order = p::PhaseOrder::TARGET_THEN_DRAFT;
     for eager in [false, true] {
-        let owners = draft_blas(1, eager)?;
+        let owners = draft_blas(1, eager);
         for &phase in order.phases() {
             let mut bytes = 0;
             for owner in &owners {
@@ -477,10 +474,9 @@ fn draft_blas_begins_at_draft_load_and_counts_eager_modules_once() -> Result<()>
                 }
             }
             let expected = if order.at_or_before(p::Phase::DraftLoad, phase) {
-                SM120_BLAS_HANDLE_BYTES + SM120_BLAS_INIT_BYTES + if eager { SM120_EAGER_BLAS_EXTRA_BYTES } else { 0 }
+                SM120_BLAS_HANDLE_BYTES + if eager { SM120_BLAS_INIT_BYTES + SM120_EAGER_BLAS_EXTRA_BYTES } else { 0 }
             } else { 0 };
             assert_eq!(bytes, expected, "{phase}, eager={eager}");
         }
     }
-    Ok(())
 }
