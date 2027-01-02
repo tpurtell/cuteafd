@@ -23,6 +23,7 @@ if _SCRIPTS_LIB not in sys.path:
 
 import cache_gc_host_agent as agent  # noqa: E402
 import cache_gc_multihost as mh  # noqa: E402
+from hermetic_env import minimal_env  # noqa: E402
 
 _CLI_PATH = _REPO_ROOT / 'scripts/dev/cache-gc'
 _OPEN_CONNS: list[sqlite3.Connection] = []
@@ -282,6 +283,13 @@ def _make_env(tmp_path: Path) -> dict:
     }
 
 
+def _cli_env(env: dict) -> dict[str, str]:
+    """Hermetic subprocess environment with env['docker_bin'] ahead of conftest's session docker stub."""
+    docker_dir = str(Path(env['docker_bin']).parent)
+    base_path = os.environ.get('PATH', '')
+    return minimal_env(PATH=f'{docker_dir}{os.pathsep}{base_path}' if base_path else docker_dir)
+
+
 def _fake_lease_mgr(spec, lock_name, *, mode, actor, max_run_secs, exclusive=False):
     from contextlib import nullcontext
     return nullcontext(mh.LeaseGrant(acquired=True, lock=lock_name or 'build', ticket_seq=999, exclusive=exclusive))
@@ -352,7 +360,10 @@ def _open_fds_under(root: Path) -> list[str]:
 def test_opt_in_isolation_other_classes_never_touch_logit_dumps(tmp_path):
     env = _make_env(tmp_path)
     run_rel = '2026/12/29/ling1391-fp8/scoring-42176'
-    logit = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    logit = _write_old_file(env['work_data'] / run_rel / 'logits.bin', age_hours_before_wall=48.0)
+    idle_blob = _write_old_file(env['caches'] / 'builds/idle-check/blob', b'IDLE', age_hours_before_wall=48.0)
+    old_ts = idle_blob.stat().st_mtime
+    os.utime(idle_blob.parent, (old_ts, old_ts))
 
     for cls in ('scraps', 'build-caches', 'docker', 'all'):
         ec, rep = _run_gc(env, cleanup_class=cls, approved_runs=None, older_than_hours=24.0)
@@ -363,9 +374,11 @@ def test_opt_in_isolation_other_classes_never_touch_logit_dumps(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(_CLI_PATH), '--days', '1', '--dry-run', '--no-docker-prune',
          '--no-placement-prune', '--root', str(env['caches'])],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, env=_cli_env(env), timeout=30,
     )
-    assert proc.returncode == 0
+    assert proc.returncode == 0, proc.stderr
+    assert 'builds/idle-check' in proc.stdout
+    assert str(logit) not in proc.stdout
     assert logit.exists()
 
 
@@ -401,7 +414,7 @@ def test_approved_runs_validation_provenance_ttl_floor_and_cli_requirements(tmp_
          '--approved-run', '2026/12/29/run-a', '--approved-by', 'agy', '--approval-item', '1777',
          '--older-than-hours', '0.001',
          '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, env=_cli_env(env), timeout=30,
     )
     assert cli_ttl.returncode != 0
     assert '24h' in cli_ttl.stderr
@@ -439,7 +452,7 @@ def test_approved_runs_validation_provenance_ttl_floor_and_cli_requirements(tmp_
         cli_err = subprocess.run(
             [sys.executable, str(_CLI_PATH), '--hosts', 'raptor', '--plan', '--class', 'logit-dumps',
              *extra, '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, env=_cli_env(env), timeout=30,
         )
         assert cli_err.returncode != 0
 
@@ -1699,7 +1712,7 @@ def test_approval_item_validated_against_peerswarm_db_items_table(tmp_path):
             [sys.executable, str(_CLI_PATH), '--hosts', 'raptor', '--plan', '--class', 'logit-dumps',
              '--approved-run', run_rel, '--approved-by', 'agy', '--approval-item', missing_id,
              '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, env=_cli_env(env), timeout=30,
         )
         assert cli_res.returncode == 2
         assert 'does not exist in PeerSwarm DB items table' in (cli_res.stderr + cli_res.stdout)
@@ -1709,7 +1722,7 @@ def test_approval_item_validated_against_peerswarm_db_items_table(tmp_path):
         [sys.executable, str(_CLI_PATH), '--hosts', 'raptor', '--plan', '--class', 'logit-dumps',
          '--approved-run', run_rel, '--approved-by', 'agy', '--approval-item', 'banana',
          '--root', str(env['caches']), '--peerswarm-config', str(env['config']), '--peerswarm-db', str(env['db'])],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, env=_cli_env(env), timeout=30,
     )
     assert cli_banana.returncode != 0
     assert 'positive PeerSwarm item ID' in cli_banana.stderr
