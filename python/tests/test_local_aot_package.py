@@ -766,8 +766,20 @@ def test_installed_expert_plan():
             assert match and int(match[1]) + int(match[2]) == available, reason
             print("host fit", available, reason)
             placement["reason"] = reason.replace(match[1] + " B headroom", "<live> B headroom")
+            ledger = report["phase_ledger"]
+            budget, = (b for b in ledger["budgets"] if b["id"] == "coordinator host RAM")
+            assert budget["baseline"]["Sampled"].pop("free") == available
+            for phase in ledger["phases"]:
+                if phase["budget"] == budget["id"]:
+                    assert phase.pop("available") == available
+            # Keep the exact deduction for fixed owners in the mapped-table budget.
+            mapped = report["mapped_placement"]
+            allowance = mapped.pop("host_budget_bytes")
+            mapped["deduction_bytes"] = available - allowance
             layout = report["memory_layout"]
-            layout["notes"] = [note.replace(reason, placement["reason"]) for note in layout["notes"]]
+            layout["notes"] = [note.replace(reason, placement["reason"]).replace(
+                f"against {allowance} available bytes", "against <live> available bytes")
+                for note in layout["notes"]]
             return report
 
         reference = plan(env)
