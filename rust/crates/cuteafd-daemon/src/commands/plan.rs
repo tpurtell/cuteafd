@@ -1,4 +1,5 @@
 //! `cuteafd plan`: inspect a checkpoint and report what this build can serve.
+mod expert_aot;
 use anyhow::{Context, Result};
 use cuteafd_loader_plan::{plan::budget_bytes, plan::render, plan::ExpertPlacement, plan::PlanError, plan::PlanOptions};
 #[cfg(test)]
@@ -2075,6 +2076,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             download it or name it with --drafter-snapshot", cuteafd_loader_lfm3::families::lfm3::draft::MODEL,
             cuteafd_loader_lfm3::families::lfm3::draft::REVISION);
     }
+    // Hold every linked group through all planning passes, including early returns.
+    let _expert_workspace = expert_aot::prepare(&mut args)?;
     let mut options = options(&args)?;
     if family == "lfm3" {
         if args.speculator == "off" {
@@ -7441,6 +7444,7 @@ mod tests {
             native_mtp_layers: 3,
             workspace_manifest: None,
             ernie_draft_qualification: None,
+            expert_aot_bundle: None,
         }
     }
 

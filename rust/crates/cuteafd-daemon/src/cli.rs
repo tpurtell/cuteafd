@@ -758,6 +758,10 @@ pub(crate) struct PlanArgs {
     /// Matching image PROGRAMS.json for exact V4 Flash/Pro workspaces.
     #[arg(long)]
     pub(crate) workspace_manifest: Option<PathBuf>,
+    /// Internal coordinator preflight for a selected Stage A expert slice.
+    #[arg(long, hide = true, conflicts_with_all = ["ernie_draft_qualification", "mimo_expert_manifest", "resolve_settings_only",
+        "files", "fetch", "role", "file_layout"])]
+    pub(crate) expert_aot_bundle: Option<PathBuf>,
     /// Local sealed coordinator artifact bundle, private ERNIE BF16 qualification only.
     #[arg(long, hide = true)]
     pub(crate) ernie_draft_qualification: Option<PathBuf>,
