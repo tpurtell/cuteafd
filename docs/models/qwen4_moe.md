@@ -238,6 +238,13 @@ TP2/TP4 Spark layouts round each rank's partial reply to BF16 before coordinator
 reduction, so greedy outputs are not byte-exact with TP1 RTX-only, while
 generated-row fidelity passes within noise (#691).
 
+With `EXPERT_SWAP_BOUNDARY=static` or `on`, the card also runs a layer alone, in prefill and in
+decode, if the expert cache holds all its experts (#1775). Prefill on the card needs a larger expert
+workspace there, and the plan reserves it only if it completes a layer that way. Otherwise every layer
+leaves at least one expert to the Sparks. Such a layer prefills in INT8 where the package has the
+programs, like one of `RTX_EXPERT_LAYERS`. `cuteafd plan --layout` and the log of the start say which
+of the two it is.
+
 The following measurements compare INT8 and exact prefill on
 FITQp K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384 rows each for decode and prefill,
 2026-12-16).

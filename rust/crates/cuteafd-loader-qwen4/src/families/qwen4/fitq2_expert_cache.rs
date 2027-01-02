@@ -12,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{
         plan_balanced_static_startup_fill, ExpertSwapBoundary, StartupFillBudget, StartupFillPlan,
-        StartupLayerSpec, PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        StartupLayerSpec, PRIORITY_TIER_STANDARD,
     },
     memory_layout::MemoryLayout,
     unqualified_work::UnqualifiedWorkWarning,
@@ -29,8 +29,9 @@ use cuteafd_loader_placement::{
     },
     placement::{
         expert_cache::{
-            extract_online_expert_codes, fitq2_startup_layer_specs, Fitq2OnlineCacheAdmission,
-            Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            extract_online_expert_codes, fitq2_startup_layer_specs, solve_workspace, workspace_note, Attempt,
+            CacheWorkspace, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing,
+            OnlinePullPlanSizing,
         },
         fitq2_admission::{lacks_memory, rising},
         planner::Refusal,
@@ -404,7 +405,7 @@ pub fn routed_layer_prefixes(
 }
 
 /// Compute exact single-card RTX expert workspace `[scratch, output]` and per-request scratch list
-/// for `workspace_rows` (`decode_rows` when `P == 0`, `bound_rows` when `P > 0`).
+/// for `workspace_rows` ([`CacheWorkspace::rows`]).
 pub fn rtx_partial_workspace_for_rows(
     catalog: &Qwen4Fitq2Catalog,
     topology: &Qwen4Fitq2Topology,
@@ -626,19 +627,6 @@ pub fn solve_fitq2_memory_layout_with_swap(
 
     let pinned_p = topology.onboard_layers;
     let remote_count = topology.total_layers - pinned_p;
-    let workspace_rows = if pinned_p == 0 {
-        topology.decode_rows
-    } else {
-        topology.bound_rows()
-    };
-    let rtx_prefill = if pinned_p == 0 {
-        Policy::Exact
-    } else {
-        bank.resolved_prefill.rtx_routed
-    };
-    let (card_workspace, card_scratch, rtx_routed_policy) =
-        rtx_partial_workspace_for_rows(catalog, topology, manifest_path, workspace_rows, rtx_prefill)?;
-    let rtx_a8 = rtx_routed_policy.staging_policy() == Policy::Int8;
     let split = Fitq2SplitWorkSizing::compute(
         topology.decode_rows,
         cfg.hidden,
@@ -656,210 +644,56 @@ pub fn solve_fitq2_memory_layout_with_swap(
     let mut locked_layout = layout.clone();
     locked_layout.pool_tokens = Some(target_pool_tokens);
 
-    let fallback_to_off = |mut pass1: MemoryLayout, fb: Qwen4PartialCacheFallback| {
-        pass1.notes.push(format_partial_cache_fallback_note(
-            boundary,
-            Some(&fb),
-            target_pool_tokens,
-            ref_off_onboard_layers,
-        ));
-        AdmittedQwen4Fitq2Layout {
-            memory_layout: pass1,
-            fits: true,
-            hints: pass1_hints.clone(),
-            partial_expert_cache: None,
-            partial_cache_fallback: Some(fb),
-        }
-    };
-
-    // Pass 1b: exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` to measure true
-    // GPU 0 slack. If `online_mode` fails capacity shortfall with online pull/export owners
-    // included, retry an owner-free dry-run (`dry_omitted_online = true`) and accept it in Pass 2
-    // ONLY if every cached remote layer fills 100% completely (`swappable_layer_ids.is_empty()`),
-    // so Pass 2 strips online owners anyway (`253152d6ee`).
-    let run_dry = |include_online: bool| -> Result<(
-        Option<(MemoryLayout, Option<OnlinePullPlanSizing>)>,
-        Option<Qwen4PartialCacheFallback>,
-    )> {
-        let online_sizing = if include_online {
-            Some(OnlinePullPlanSizing::compute(
-                view,
-                cfg.hidden,
-                cfg.moe_intermediate,
-                cfg.experts,
-                true,
-                topology.spark_ranks,
-                remote_count,
-            )?)
-        } else {
-            None
-        };
-        let contract = Fitq2PartialCacheContract {
-            pinned_layers: pinned_p,
-            arena_layout: dry_arena.clone(),
-            workspace_rows,
-            card_workspace,
-            card_scratch: card_scratch.clone(),
-            rtx_routed_policy,
-            split,
-            online: online_sizing,
-            partial_transient_peak_bytes: 0,
-        };
-        let (dry_layout, dry_fits, dry_hints, dry_shortfall) = solve_fitq2_memory_layout_inner(
-            catalog,
-            topology,
-            bank,
-            table,
-            staging,
-            &locked_layout,
-            manifest_path,
-            spark_budget_fallback,
-            live,
-            draft,
-            encoder,
-            Some(&contract),
-        )?;
-        if dry_fits && dry_layout.pool_tokens == target_pool_tokens {
-            Ok((Some((dry_layout, online_sizing)), None))
-        } else {
-            let fb = dry_shortfall.unwrap_or_else(|| {
-                let detail = dry_hints
-                    .iter()
-                    .map(|h| h.what.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Qwen4PartialCacheFallback::CardVramShortfall { detail }
-            });
-            Ok((None, Some(fb)))
-        }
-    };
-
-    let (mut selected_dry, primary_fallback) = run_dry(online_mode)?;
-    let mut dry_omitted_online = false;
-    if selected_dry.is_none() && online_mode {
-        let (owner_free_dry, _) = run_dry(false)?;
-        if owner_free_dry.is_some() {
-            selected_dry = owner_free_dry;
-            dry_omitted_online = true;
-        }
-    }
-
-    let Some((dry_layout, online_sizing)) = selected_dry else {
-        let reason = primary_fallback.unwrap_or_else(|| {
-            Qwen4PartialCacheFallback::CardVramShortfall {
-                detail: "partial expert cache dry-run did not fit".into(),
-            }
-        });
-        return Ok(fallback_to_off(pass1_layout, reason));
-    };
-
-    let rtx0_dev = dry_layout
-        .devices
-        .first()
-        .context("Qwen4 MoE FITQ 2.0 dry-run layout missing GPU 0")?;
-    let mut slack = rtx0_dev
-        .capacity_bytes
-        .saturating_sub(rtx0_dev.used_bytes());
-    if layout.weight_budget_bytes > 0 {
-        let current_weights: u64 = rtx0_dev
-            .items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.category,
-                    cuteafd_core::memory_layout::Category::Weights
-                        | cuteafd_core::memory_layout::Category::Experts
-                )
-            })
-            .map(|i| i.bytes)
-            .sum();
-        slack = slack.min(layout.weight_budget_bytes.saturating_sub(current_weights));
-    }
-    // Account for ~0.5% SM120 arena granularity + alignment overhead on the unified arena.
-    let mut cache_budget = slack.saturating_mul(995) / 1000;
-    if let Some(cap_bytes) = swap.budget_bytes {
-        cache_budget = cache_budget.min(cap_bytes);
-    }
-
     let pinned_set: BTreeSet<usize> = (0..pinned_p).collect();
-
     let routed: Vec<usize> = (0..catalog.geometry.layers).collect();
     let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
         swap.ranking.as_ref(), swap.saved_use.as_ref(), view, &routed, catalog.geometry.experts,
     );
 
-    // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
-    let mut last_shortfall: Option<Qwen4PartialCacheFallback> = None;
-    for _attempt in 0..6 {
-        if cache_budget == 0 {
-            break;
+    let admit_cache = |workspace: CacheWorkspace| -> Result<Attempt<AdmittedQwen4Fitq2Layout, Qwen4PartialCacheFallback>> {
+        if workspace == CacheWorkspace::Prefill && bank.card_prefill.is_none() {
+            return Ok(Attempt::Idle);
         }
-        let fill_budget = StartupFillBudget {
-            boundary,
-            cache_bytes: cache_budget,
-            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
-            arena_alignment_bytes: 256,
-            exec_workspace_bytes: 0,
-            decode_lanes: 1,
-            split_work_bytes: 0,
-        };
-        let (plan, partial_staged, layer_specs) = plan_qwen4_balanced_partial_fill(
-            view,
-            catalog,
-            &pinned_set,
-            &fill_budget,
-            rtx_a8,
-            bank.tile_order,
-            start.fill(),
-        )?;
-        if partial_staged.is_empty() {
-            break;
-        }
-        let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
-        // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
-        // excluded from online swap tables; only genuinely partial-residency layers (`is_some()`)
-        // enter online swapping (`253152d6ee`). All-complete starts strip online pull/export owners!
-        let swappable_layer_ids: Vec<usize> = partial_staged
-            .iter()
-            .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
-            .collect();
-        if dry_omitted_online && !swappable_layer_ids.is_empty() {
-            let reason = primary_fallback.unwrap_or_else(|| {
-                Qwen4PartialCacheFallback::CardVramShortfall {
-                    detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
-                }
-            });
-            return Ok(fallback_to_off(pass1_layout, reason));
-        }
-        let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
-            online_sizing
-        } else {
-            None
-        };
+        let workspace_rows = workspace.rows(pinned_p > 0, topology.decode_rows, topology.bound_rows());
+        let rtx_prefill = bank.card_prefill_for(pinned_p > 0 || workspace == CacheWorkspace::Prefill)?;
+        let (card_workspace, card_scratch, rtx_routed_policy) =
+            rtx_partial_workspace_for_rows(catalog, topology, manifest_path, workspace_rows, rtx_prefill)?;
+        let rtx_a8 = rtx_routed_policy.staging_policy() == Policy::Int8;
 
-        let mut all_rtx_layers = whole_staged.clone();
-        all_rtx_layers.extend(partial_staged);
-        all_rtx_layers.sort_by_key(|(id, _)| *id);
-        let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
-        let partial_transient_peak_bytes = all_rtx_layers
-            .iter()
-            .map(|(_, layer)| layer.transient_expert_staging_bytes)
-            .max()
-            .unwrap_or(0);
-
-        let pass2_contract = Fitq2PartialCacheContract {
-            pinned_layers: pinned_p,
-            arena_layout: Some(arena_layout.clone()),
-            workspace_rows,
-            card_workspace,
-            card_scratch: card_scratch.clone(),
-            rtx_routed_policy,
-            split,
-            online: attempt_online_sizing,
-            partial_transient_peak_bytes,
-        };
-        let (mut solved_layout, solved_fits, solved_hints, solved_shortfall) =
-            solve_fitq2_memory_layout_inner(
+        // Pass 1b: exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` to measure true
+        // GPU 0 slack. If `online_mode` fails capacity shortfall with online pull/export owners
+        // included, retry an owner-free dry-run (`dry_omitted_online = true`) and accept it in Pass 2
+        // ONLY if every cached remote layer fills 100% completely (`swappable_layer_ids.is_empty()`),
+        // so Pass 2 strips online owners anyway (`253152d6ee`).
+        let run_dry = |include_online: bool| -> Result<(
+            Option<(MemoryLayout, Option<OnlinePullPlanSizing>)>,
+            Option<Qwen4PartialCacheFallback>,
+        )> {
+            let online_sizing = if include_online {
+                Some(OnlinePullPlanSizing::compute(
+                    view,
+                    cfg.hidden,
+                    cfg.moe_intermediate,
+                    cfg.experts,
+                    true,
+                    topology.spark_ranks,
+                    remote_count,
+                )?)
+            } else {
+                None
+            };
+            let contract = Fitq2PartialCacheContract {
+                pinned_layers: pinned_p,
+                arena_layout: dry_arena.clone(),
+                workspace_rows,
+                card_workspace,
+                card_scratch: card_scratch.clone(),
+                rtx_routed_policy,
+                split,
+                online: online_sizing,
+                partial_transient_peak_bytes: 0,
+            };
+            let (dry_layout, dry_fits, dry_hints, dry_shortfall) = solve_fitq2_memory_layout_inner(
                 catalog,
                 topology,
                 bank,
@@ -871,65 +705,233 @@ pub fn solve_fitq2_memory_layout_with_swap(
                 live,
                 draft,
                 encoder,
-                Some(&pass2_contract),
+                Some(&contract),
             )?;
-        if solved_fits && solved_layout.pool_tokens == target_pool_tokens {
-            let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
-                sizing,
-                expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
-                start: start.clone(),
-            });
-            let pull_note = online.as_ref().map_or_else(String::new, |o| {
-                format!(
-                    ", pull_area_bytes={}, k_stage={}",
-                    o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-                )
-            });
-            solved_layout.notes.push(format!(
-                "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
-                plan.boundary,
-                pinned_p,
-                partial_layer_ids.len(),
-                plan.cached_expert_count,
-                arena_layout.bytes(),
-            ));
-            return Ok(AdmittedQwen4Fitq2Layout {
-                memory_layout: solved_layout,
-                fits: true,
-                hints: solved_hints,
-                partial_expert_cache: Some(Fitq2PartialCacheAdmission {
-                    plan,
-                    rtx_layers: all_rtx_layers,
-                    partial_layer_ids,
-                    arena_layout,
-                    card1: None,
-                    spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
-                    workspace_rows,
-                    card_workspace,
-                    card_scratch,
-                    split,
-                    online,
-                    saved_use: start.saved().cloned(),
-                    reference_off_onboard_layers: ref_off_onboard_layers,
-                    reference_off_arena_bytes: ref_off_arena_bytes,
-                }),
-                partial_cache_fallback: None,
-            });
-        }
-        last_shortfall = solved_shortfall;
-        cache_budget = cache_budget.saturating_mul(96) / 100;
-    }
+            if dry_fits && dry_layout.pool_tokens == target_pool_tokens {
+                Ok((Some((dry_layout, online_sizing)), None))
+            } else {
+                let fb = dry_shortfall.unwrap_or_else(|| {
+                    let detail = dry_hints
+                        .iter()
+                        .map(|h| h.what.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Qwen4PartialCacheFallback::CardVramShortfall { detail }
+                });
+                Ok((None, Some(fb)))
+            }
+        };
 
-    let reason = if dry_omitted_online {
-        primary_fallback.unwrap_or_else(|| Qwen4PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        })
-    } else {
-        last_shortfall.unwrap_or_else(|| Qwen4PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        })
+        let (mut selected_dry, primary_fallback) = run_dry(online_mode)?;
+        let mut dry_omitted_online = false;
+        if selected_dry.is_none() && online_mode {
+            let (owner_free_dry, _) = run_dry(false)?;
+            if owner_free_dry.is_some() {
+                selected_dry = owner_free_dry;
+                dry_omitted_online = true;
+            }
+        }
+
+        let Some((dry_layout, online_sizing)) = selected_dry else {
+            let reason = primary_fallback.unwrap_or_else(|| {
+                Qwen4PartialCacheFallback::CardVramShortfall {
+                    detail: "partial expert cache dry-run did not fit".into(),
+                }
+            });
+            return Ok(Attempt::Refused(reason));
+        };
+
+        let rtx0_dev = dry_layout
+            .devices
+            .first()
+            .context("Qwen4 MoE FITQ 2.0 dry-run layout missing GPU 0")?;
+        let mut slack = rtx0_dev
+            .capacity_bytes
+            .saturating_sub(rtx0_dev.used_bytes());
+        if layout.weight_budget_bytes > 0 {
+            let current_weights: u64 = rtx0_dev
+                .items
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.category,
+                        cuteafd_core::memory_layout::Category::Weights
+                            | cuteafd_core::memory_layout::Category::Experts
+                    )
+                })
+                .map(|i| i.bytes)
+                .sum();
+            slack = slack.min(layout.weight_budget_bytes.saturating_sub(current_weights));
+        }
+        // Account for ~0.5% SM120 arena granularity + alignment overhead on the unified arena.
+        let mut cache_budget = slack.saturating_mul(995) / 1000;
+        if let Some(cap_bytes) = swap.budget_bytes {
+            cache_budget = cache_budget.min(cap_bytes);
+        }
+
+        // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
+        let mut last_shortfall: Option<Qwen4PartialCacheFallback> = None;
+        for _attempt in 0..6 {
+            if cache_budget == 0 {
+                break;
+            }
+            let fill_budget = StartupFillBudget {
+                boundary,
+                cache_bytes: cache_budget,
+                per_layer_local_cap: workspace.layer_cap(cfg.experts),
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            };
+            let (plan, partial_staged, layer_specs) = plan_qwen4_balanced_partial_fill(
+                view,
+                catalog,
+                &pinned_set,
+                &fill_budget,
+                rtx_a8,
+                bank.tile_order,
+                start.fill(),
+            )?;
+            if partial_staged.is_empty() {
+                break;
+            }
+            if workspace.idles(pinned_p > 0, &plan) {
+                return Ok(Attempt::Idle);
+            }
+            let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+            // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
+            // excluded from online swap tables; only genuinely partial-residency layers (`is_some()`)
+            // enter online swapping (`253152d6ee`). All-complete starts strip online pull/export owners!
+            let swappable_layer_ids: Vec<usize> = partial_staged
+                .iter()
+                .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+                .collect();
+            if dry_omitted_online && !swappable_layer_ids.is_empty() {
+                let reason = primary_fallback.unwrap_or_else(|| {
+                    Qwen4PartialCacheFallback::CardVramShortfall {
+                        detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+                    }
+                });
+                return Ok(Attempt::Refused(reason));
+            }
+            let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
+                online_sizing
+            } else {
+                None
+            };
+
+            let mut all_rtx_layers = whole_staged.clone();
+            all_rtx_layers.extend(partial_staged);
+            all_rtx_layers.sort_by_key(|(id, _)| *id);
+            let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
+            let partial_transient_peak_bytes = all_rtx_layers
+                .iter()
+                .map(|(_, layer)| layer.transient_expert_staging_bytes)
+                .max()
+                .unwrap_or(0);
+
+            let pass2_contract = Fitq2PartialCacheContract {
+                pinned_layers: pinned_p,
+                arena_layout: Some(arena_layout.clone()),
+                workspace_rows,
+                card_workspace,
+                card_scratch: card_scratch.clone(),
+                rtx_routed_policy,
+                split,
+                online: attempt_online_sizing,
+                partial_transient_peak_bytes,
+            };
+            let (mut solved_layout, solved_fits, solved_hints, solved_shortfall) =
+                solve_fitq2_memory_layout_inner(
+                    catalog,
+                    topology,
+                    bank,
+                    table,
+                    staging,
+                    &locked_layout,
+                    manifest_path,
+                    spark_budget_fallback,
+                    live,
+                    draft,
+                    encoder,
+                    Some(&pass2_contract),
+                )?;
+            if solved_fits && solved_layout.pool_tokens == target_pool_tokens {
+                let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
+                    sizing,
+                    expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                    start: start.clone(),
+                });
+                let pull_note = online.as_ref().map_or_else(String::new, |o| {
+                    format!(
+                        ", pull_area_bytes={}, k_stage={}",
+                        o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+                    )
+                });
+                solved_layout.notes.push(format!(
+                    "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+                    plan.boundary,
+                    pinned_p,
+                    partial_layer_ids.len(),
+                    plan.cached_expert_count,
+                    arena_layout.bytes(),
+                ));
+                let mut admitted = AdmittedQwen4Fitq2Layout {
+                    memory_layout: solved_layout,
+                    fits: true,
+                    hints: solved_hints,
+                    partial_expert_cache: Some(Fitq2PartialCacheAdmission {
+                        plan,
+                        rtx_layers: all_rtx_layers,
+                        partial_layer_ids,
+                        arena_layout,
+                        card1: None,
+                        spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
+                        workspace_rows,
+                        card_workspace,
+                        card_scratch,
+                        split,
+                        online,
+                        saved_use: start.saved().cloned(),
+                        reference_off_onboard_layers: ref_off_onboard_layers,
+                        reference_off_arena_bytes: ref_off_arena_bytes,
+                    }),
+                    partial_cache_fallback: None,
+                };
+                admitted.memory_layout.notes.extend(admitted.partial_expert_cache.as_ref().map(workspace_note));
+                return Ok(Attempt::Admitted(admitted));
+            }
+            last_shortfall = solved_shortfall;
+            cache_budget = cache_budget.saturating_mul(96) / 100;
+        }
+
+        let reason = if dry_omitted_online {
+            primary_fallback.unwrap_or_else(|| Qwen4PartialCacheFallback::CardVramShortfall {
+                detail: "no partial experts fit in leftover card VRAM".into(),
+            })
+        } else {
+            last_shortfall.unwrap_or_else(|| Qwen4PartialCacheFallback::CardVramShortfall {
+                detail: "no partial experts fit in leftover card VRAM".into(),
+            })
+        };
+        Ok(Attempt::Refused(reason))
     };
-    Ok(fallback_to_off(pass1_layout, reason))
+    Ok(solve_workspace(admit_cache)?.unwrap_or_else(|fallback| {
+        pass1_layout.notes.push(format_partial_cache_fallback_note(
+            boundary,
+            Some(&fallback),
+            target_pool_tokens,
+            ref_off_onboard_layers,
+        ));
+        AdmittedQwen4Fitq2Layout {
+            memory_layout: pass1_layout,
+            fits: true,
+            hints: pass1_hints,
+            partial_expert_cache: None,
+            partial_cache_fallback: Some(fallback),
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -1585,6 +1587,128 @@ mod tests {
             "DirectMount and PushGroup must admit identical partial expert arena sizing"
         );
 
+        Ok(())
+    }
+
+    /// Without a layer pinned whole, the card has workspace for prefill only if the cache completes a layer (#1775). Otherwise it
+    /// is that for decode, and every layer leaves an expert to the Sparks, even where the last one would fit beside it.
+    #[test]
+    fn complete_layers_bring_the_workspace_for_prefill() -> Result<()> {
+        use crate::families::qwen4::fitq2::{test_fixture::{install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
+            verify_program_bank_with_draft_and_swap};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2}, fitq2::slots::SlotClass};
+        use cuteafd_loader_placement::{placement::expert_cache::complete_layers, plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request}};
+        use cuteafd_loader_plan::plan::testing::SimulatedHost;
+
+        let (snap, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
+        (spec.routed_codes, spec.down_code_shift) = (vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], 1);
+        write_qwen4_fitq2_snapshot(snap.path(), &spec)?;
+        let manifest = install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let (layers, experts) = (catalog.geometry.layers, catalog.geometry.experts);
+        let reply = cuteafd_core::SparkReplyFormat::Bf16;
+        let topology = |pinned| Qwen4Fitq2Topology::new(1, 2, pinned, layers, 2752, 3, 64, crate::placement::families::qwen4::moe_plan::MountMode::DirectMount);
+        let admit = |pinned: usize, boundary, card: u64, budget_bytes: Option<u64>, request| -> Result<(ProgramBankVerification, AdmittedQwen4Fitq2Layout)> {
+            let topology = topology(pinned)?;
+            let bank = verify_program_bank_with_draft_and_swap(&catalog, &topology, &manifest, request, reply, &[188], None, true)?;
+            let table = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, request, Some(&manifest), reply)?;
+            let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill, bank.tile_order)?;
+            let mut layout = SimulatedHost::raptor().layout();
+            (layout.rtx_bytes, layout.spark_bytes, layout.spark_rank_bytes) = (vec![card], 120 << 30, vec![120 << 30; 8]);
+            (layout.workspace_manifest, layout.fitq_prefill, layout.fitq_decode) = (Some(manifest.clone()), request, fitq_decode::Request::EXACT);
+            (layout.native_mtp_layers, layout.pool_tokens, layout.context_tokens) = (0, Some(131_072), 131_072);
+            (layout.decode_graphs, layout.mimo_prefix_entries, layout.host_cache_bytes) = (false, 0, Some(0));
+            (layout.concurrency, layout.state_slots) = (8, Some(8));
+            layout.expert_swap_boundary = boundary;
+            let swap = Qwen4ExpertSwapOptions { boundary, budget_bytes, ranking: None, saved_use: None };
+            let admitted = solve_fitq2_memory_layout_with_swap(&view, &catalog, &topology, &bank, &table, &staging, &layout, &manifest, None,
+                Fitq2LiveSamples::default(), None, None, &swap)?;
+            ensure!(admitted.fits, "{:?}", admitted.hints);
+            Ok((bank, admitted))
+        };
+        let workspace = |rows, prefill| anyhow::Ok(rtx_partial_workspace_for_rows(&catalog, &topology(0)?, &manifest, rows, prefill)?.0);
+        let note = |admitted: &AdmittedQwen4Fitq2Layout| admitted.memory_layout.notes.iter().filter(|note| note.contains("expert workspace on each card"))
+            .cloned().collect::<Vec<_>>();
+        let free = |admitted: &AdmittedQwen4Fitq2Layout| {
+            let card = &admitted.memory_layout.devices[0];
+            card.capacity_bytes - card.used_bytes()
+        };
+        let most_rows = topology(0)?.bound_rows();
+        let all_layers = (0..layers).collect::<Vec<_>>();
+        let card = 1024 << 30;
+
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            // Room for every expert: the card prefills every layer, in INT8 by default, as if they were pinned.
+            let (bank, all) = admit(0, boundary, card, None, Request::Auto)?;
+            assert_eq!((bank.resolved_prefill.rtx_routed, bank.card_prefill), (Policy::Exact, Some(Policy::Int8)));
+            assert_eq!(bank.card_prefill, admit(1, boundary, card, None, Request::Auto)?.0.card_prefill, "{boundary}: one pinned");
+            let cache = all.partial_expert_cache.as_ref().unwrap();
+            assert_eq!(complete_layers(&cache.plan).collect::<Vec<_>>(), all_layers, "{boundary}");
+            assert_eq!((cache.workspace_rows, cache.card_workspace), (most_rows, workspace(most_rows, Policy::Int8)?), "{boundary}");
+            assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
+            assert_eq!(note(&all), [format!("expert workspace on each card for prefill: {most_rows} rows, {} bytes; {layers} layers of the cache are \
+                complete {all_layers:?}", cache.card_workspace.iter().sum::<u64>())], "{boundary}");
+
+            // Room for some layers and a part of the others.
+            let full = cache.arena_layout.bytes() as u64;
+            let expert = full / (layers * experts) as u64;
+            let (_, some) = admit(0, boundary, card, Some(full - layers as u64 / 2 * expert), Request::Auto)?;
+            let partly = some.partial_expert_cache.as_ref().unwrap();
+            let complete = complete_layers(&partly.plan).collect::<Vec<_>>();
+            assert!((1..layers).contains(&complete.len()), "{boundary}: {complete:?}");
+            assert_eq!((partly.workspace_rows, partly.card_workspace), (most_rows, cache.card_workspace), "{boundary}");
+            for (layer, plan) in &partly.rtx_layers {
+                assert_eq!(plan.is_partial_residency(), !complete.contains(layer), "{boundary}: layer {layer}");
+            }
+            assert_eq!(partly.online.as_ref().map(|online| online.expert_codes.keys().any(|layer| complete.contains(layer))),
+                boundary.is_online().then_some(false));
+
+            // A card too small for the last expert of every layer. Half of what the workspace for prefill takes more is missing
+            // beside it, so the smaller one has room for some of those experts.
+            let small = workspace(64, Policy::Exact)?;
+            let extra = cache.card_workspace.iter().sum::<u64>() - small.iter().sum::<u64>();
+            let usable = all.memory_layout.devices[0].used_bytes() - layers as u64 * expert - extra / 2;
+            // What a card keeps free grows with its size.
+            let (mut size, mut none) = (usable, None);
+            for _ in 0..4 {
+                let (_, admitted) = admit(0, boundary, size, None, Request::Auto)?;
+                size = size + usable - admitted.memory_layout.devices[0].capacity_bytes;
+                none = Some(admitted);
+            }
+            let none = none.unwrap();
+            assert_eq!(none.memory_layout.devices[0].capacity_bytes, usable, "{boundary}");
+            let (_, half) = admit(0, boundary, card, Some(full / 2), Request::Auto)?;
+            for admitted in [&none, &half] {
+                let cache = admitted.partial_expert_cache.as_ref().unwrap();
+                assert_eq!(complete_layers(&cache.plan).count(), 0, "{boundary}");
+                assert!(cache.plan.layers.iter().all(|layer| layer.resident_count < experts), "{boundary}");
+                assert_eq!((CacheWorkspace::of(cache), cache.workspace_rows, cache.card_workspace), (CacheWorkspace::Decode, 64, small), "{boundary}");
+                assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
+                assert!(note(admitted)[0].contains("for decode: 64 rows"), "{:?}", note(admitted));
+            }
+            assert!(free(&none) >= expert, "{boundary}: {} bytes are free, so this card shows nothing", free(&none));
+        }
+
+        // `EXL3_PREFILL=exact` prefills those layers in 16 bits.
+        let (bank, exact) = admit(0, ExpertSwapBoundary::Static, card, None, Request::Exact)?;
+        let cache = exact.partial_expert_cache.unwrap();
+        assert_eq!((bank.card_prefill, cache.workspace_rows, cache.card_workspace), (Some(Policy::Exact), most_rows, workspace(most_rows, Policy::Exact)?));
+
+        // Without the INT8 programs for prefill units, a launch that names INT8 completes no layer. That refuses nothing.
+        let package = package_root_beside(&manifest, &catalog.package_name())?.join(topology(0)?.rtx_partition(&catalog.geometry, 0)?.layout_name);
+        for entry in std::fs::read_dir(package)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with("-a8") { std::fs::remove_dir_all(entry.path())?; }
+        }
+        let (bank, _) = admit(0, ExpertSwapBoundary::Static, card, None, Request::Auto)?;
+        assert_eq!(bank.card_prefill, Some(Policy::Exact), "auto takes what the package has");
+        assert!(admit(1, ExpertSwapBoundary::Static, card, None, Request::Int8).is_err(), "a pinned layer needs them");
+        let (bank, decodes) = admit(0, ExpertSwapBoundary::Static, card, None, Request::Int8)?;
+        let cache = decodes.partial_expert_cache.unwrap();
+        assert_eq!((bank.card_prefill, CacheWorkspace::of(&cache), cache.workspace_rows), (None, CacheWorkspace::Decode, 64));
+        assert!(cache.plan.layers.iter().all(|layer| layer.resident_count == experts - 1));
         Ok(())
     }
 

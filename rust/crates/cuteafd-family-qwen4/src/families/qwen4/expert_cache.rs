@@ -273,20 +273,16 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_online_test(
-        device: Device<'a>,
-        online: Option<OnlineStepDriver<'a>>,
-    ) -> Result<Self> {
-        let alloc = || Allocation::new(device, 256, Tag::workspace("test/qwen4-land-1746"));
-        Ok(Self {
-            bitsets: alloc()?,
-            layers: BTreeMap::new(),
-            max_rows: 4,
-            rtx_ids: alloc()?,
-            cold_masks: alloc()?,
-            hot_plus_shared: alloc()?,
-            online,
-            fixed_use: None,
-        })
+    pub(crate) fn for_online_test(device: Device<'a>, online: Option<OnlineStepDriver<'a>>) -> Result<Self> {
+        Self::for_test(device, BTreeMap::new(), 256, online)
+    }
+
+    /// A cache with `layers` for steps of up to 64 rows, whose buffers hold `bytes` each.
+    #[cfg(test)]
+    pub(crate) fn for_test(device: Device<'a>, layers: BTreeMap<usize, (usize, bool)>, bytes: usize,
+        online: Option<OnlineStepDriver<'a>>) -> Result<Self> {
+        let alloc = || Allocation::new(device, bytes, Tag::workspace("test/qwen4-expert-cache"));
+        Ok(Self { bitsets: alloc()?, layers, max_rows: 64, rtx_ids: alloc()?, cold_masks: alloc()?, hot_plus_shared: alloc()?,
+            online, fixed_use: None })
     }
 }

@@ -859,12 +859,9 @@ impl Opened {
                 committed.is_none(),
                 "Qwen4 FITQ 2.0 partial expert cache does not use TP2 committed weights"
             );
-            let partial_prefill = if fitq2.topology.onboard_layers > 0 {
-                fitq2.bank.resolved_prefill.rtx_routed
-            } else {
-                cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
-            };
-            let partial_policy = fitq2.topology.routed_programs(fitq2.catalog.routed, partial_prefill);
+            use cuteafd_loader_placement::placement::expert_cache::{workspace_note, CacheWorkspace};
+            let prefills = CacheWorkspace::of(cache) == CacheWorkspace::Prefill;
+            let partial_policy = fitq2.topology.routed_programs(fitq2.catalog.routed, fitq2.bank.card_prefill_for(prefills)?);
             let pkg_root = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
                 &args.manifest,
                 &fitq2.catalog.package_name(),
@@ -908,7 +905,7 @@ impl Opened {
             tracing::info!(
                 boundary = %cache.plan.boundary,
                 requested = %args.fitq_prefill,
-                prefill = %if local_layers.is_empty() { "unused".to_owned() } else { partial_policy.prefill.to_string() },
+                prefill = %if prefills { partial_policy.prefill.to_string() } else { "unused".to_owned() },
                 decode = %partial_policy.decode,
                 c6_decode = partial_policy.c6_decode,
                 package = %package.display(),
@@ -917,6 +914,7 @@ impl Opened {
                 workspace_rows = cache.workspace_rows,
                 "Qwen4 MoE native FITQ 2.0 RTX routed mount (Whole + partial cache)"
             );
+            tracing::info!("Qwen4 MoE {}", workspace_note(cache));
             let rank_plans: Vec<(
                 cuteafd_loader_placement::V41Exl3Layer,
                 cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
@@ -940,7 +938,9 @@ impl Opened {
                 partial_preflight.workspace,
                 partial_preflight.required_budget_bytes,
             )?;
-            let preloaded_rank = preloaded_rtx.get_mut(0).and_then(Option::take);
+            // Before the admission nobody knew that the cache completes a layer, so the programs for decode alone were loaded. The
+            // allowance for native code covers those for prefill, as it does for a pinned layer.
+            let preloaded_rank = preloaded_rtx.get_mut(0).and_then(Option::take).filter(|_| !prefills || !local_layers.is_empty());
             let exec = weights.execution_with_modules(preloaded_rank)?;
             let weights_owner = exec.immutable_weights();
             let mut swap_targets = std::collections::BTreeMap::new();

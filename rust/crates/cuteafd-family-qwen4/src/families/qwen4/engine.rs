@@ -25,7 +25,7 @@
 use super::programs::{prefix, FixedProgram};
 use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
 use super::weights::{MtpFeedback, Qwen4Head, Qwen4Layer, Qwen4Weights};
-use crate::shared::experts::cache::{boundary, Boundary, Next, OnlineStepDriver};
+use crate::shared::experts::cache::{boundary, Boundary, CardLayers, Next, OnlineStepDriver};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
 use crate::shared::index_tail::{IndexTailLayout, IndexTails};
@@ -65,6 +65,9 @@ pub(crate) use heads::head_split_needs_copy_streams;
 pub(super) use heads::tests::{
     qwen4_moe_head_split_manifest, qwen4_moe_test_config, PROGRAMS as FLASH_TEST_PROGRAMS,
 };
+#[cfg(test)]
+#[path = "complete_layer_tests.rs"]
+mod complete_layer_tests;
 
 pub const PAGE_ROWS: usize = 64;
 /// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size
@@ -229,7 +232,6 @@ pub struct HybridExperts<'a> {
     pub terminal: Option<crate::shared::peer_split::PeerExchange<'a>>,
 }
 impl HybridExperts<'_> {
-    pub fn local_layer(&self, layer: usize) -> bool { self.local_layers.binary_search(&layer).is_ok() }
     pub(super) fn spark_world_size(&self) -> usize {
         self.transport.first().map_or(0, |link| link.borrow().world_size())
     }
@@ -1855,6 +1857,8 @@ pub struct Qwen4Engine<'a> {
     compact: Option<compact::CompactCore<'a>>,
     /// Opt-in elastic VMM KV plane pool & coordinator (`None` when `ELASTIC_VMM=off`).
     elastic_vmm: Option<super::elastic::Qwen4ElasticVmmState<'a>>,
+    /// Which layers need no Spark in the current step or prefill call.
+    card_layers: RefCell<CardLayers>,
     /// Test-only CPU mock exchange backing `with_partial_spark_exchange` while preserving the real
     /// `self.spark_link(0).borrow_mut()` lock/drop lifecycle.
     #[cfg(test)]
@@ -2590,6 +2594,7 @@ impl<'a> Qwen4Engine<'a> {
             mtp_drafts,
             dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), compact: None,
             elastic_vmm,
+            card_layers: RefCell::new(CardLayers::new(Default::default(), None)),
             #[cfg(test)]
             test_partial_exchange: None,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
@@ -2729,13 +2734,8 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
-    /// Count of target layers whose routed experts are resident locally on RTX.
-    pub(super) fn local_expert_layer_count(&self) -> usize {
-        match &self.experts {
-            Some(Experts::Hybrid(experts)) => experts.local_layers.len(),
-            _ => 0,
-        }
-    }
+    /// Count of target layers whose routed experts are all resident locally on RTX.
+    pub(super) fn local_expert_layer_count(&self) -> usize { self.card_layers.borrow().all().len() }
 
     /// Count of target layers whose routed experts execute remotely on Sparks.
     pub(super) fn remote_expert_layer_count(&self) -> usize {
@@ -2879,7 +2879,19 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub fn set_experts(&mut self, experts: Experts<'a>) {
+        self.card_layers.replace(match &experts {
+            Experts::Hybrid(HybridExperts { partial, local_layers, .. }) => CardLayers::new(local_layers.iter().copied().collect(),
+                partial.as_ref().map(|partial| partial.borrow()).as_ref().map(|partial| &partial.layers)),
+            Experts::SharedOnly => CardLayers::new(Default::default(), None),
+        });
         self.experts = Some(experts);
+    }
+
+    /// The layers that need no Spark in this step or prefill call. Every one of them starts here.
+    fn read_card_layers(&self) {
+        if let Some(Experts::Hybrid(HybridExperts { partial, .. })) = &self.experts {
+            self.card_layers.borrow_mut().read(partial.as_ref().map(|partial| partial.borrow()).as_ref().map(|partial| &partial.layers));
+        }
     }
 
     pub fn install_hybrid(&mut self, mut experts: HybridExperts<'a>,
@@ -2966,7 +2978,7 @@ impl<'a> Qwen4Engine<'a> {
                 peer.abort_word(1)?.context("Qwen rank one abort")?]))?.context("Qwen dual terminal owner")?;
             self.hops = Some(link);
         }
-        self.experts = Some(Experts::Hybrid(experts));
+        self.set_experts(Experts::Hybrid(experts));
         Ok(())
     }
 
@@ -2985,9 +2997,10 @@ impl<'a> Qwen4Engine<'a> {
         matches!(&self.experts, Some(Experts::Hybrid(experts)) if !experts.transport.is_empty())
     }
     pub fn spark_layer(&self, layer: usize) -> bool {
-        layer < self.weights.layers.len()
-            && matches!(&self.experts, Some(Experts::Hybrid(experts)) if !experts.local_layer(layer))
+        layer < self.weights.layers.len() && matches!(&self.experts, Some(Experts::Hybrid(_))) && !self.card_layer(layer)
     }
+    /// Whether the cards hold all experts of `layer`: it is pinned, or the expert cache completed it.
+    fn card_layer(&self, layer: usize) -> bool { self.card_layers.borrow().need_no_spark(layer) }
     fn spark_link(&self, owner: usize) -> Option<&RefCell<SparkLink<'a>>> {
         match &self.experts { Some(Experts::Hybrid(experts)) => experts.transport.get(owner), _ => None }
     }
@@ -4462,6 +4475,7 @@ impl<'a> Qwen4Engine<'a> {
         use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units};
         ensure!(self.bms.is_some() == prepared.is_some(),
             "Qwen BMS units dispatch lacks its prepared execution");
+        self.read_card_layers();
         let shape = self.prefill_shape.context("Qwen prefill unit shape")?.validate()?;
         ensure!(self.experts.is_some(), "Qwen prefill units need admitted experts");
         let (t, start) = (tokens.len(), placement.len);
@@ -4620,6 +4634,7 @@ impl<'a> Qwen4Engine<'a> {
         if let Some(bms) = &self.bms { bms.require_idle()?; }
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
             ensure!(self.bms.is_none(), "Qwen4 packed prefill is unsupported with BMS KV cache");
+            self.read_card_layers();
             ensure!(self.execution_stream() == self.gdn_banks[0].stream,
                 "Qwen packed tables must share the decode execution stream");
             // A sole lane issues all readers and writers in each owner stream's order.
@@ -5294,6 +5309,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             None
         };
+        self.read_card_layers();
         let step_result = if graphed {
             self.decode_graphed(w, tables, t, rows, logit_rows)
         } else {
@@ -5763,7 +5779,7 @@ impl<'a> Qwen4Engine<'a> {
         self.cfg.architecture == Qwen4Architecture::Moe
             && crate::shared::l2_prefetch::emulated_exchange_us() == 0
             && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if index < self.cfg.layers
-                && experts.local_layer(index)
+                && self.card_layer(index)
                 && matches!(experts.local.as_ref(), Some(local @ LocalRouted::Whole(_)) if !local.wire()))
     }
 
@@ -6072,7 +6088,7 @@ impl<'a> Qwen4Engine<'a> {
     fn post_norm_fused(&self, w: &Workspace<'_>, index: usize, layers: usize) -> bool {
         w.normed.is_some() && index + 1 < layers && index + 1 < self.cfg.layers
             && !self.cfg.ple_layers.contains(&(index + 1))
-            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if experts.local_layer(index)
+            && matches!(self.experts.as_ref(), Some(Experts::Hybrid(experts)) if self.card_layer(index)
                 && matches!(experts.local.as_ref(), Some(LocalRouted::Whole(whole)) if whole.routed_bf16()))
     }
 
@@ -6438,7 +6454,7 @@ impl<'a> Qwen4Engine<'a> {
         self.moe_router(w, layer, t, rows)?;
         if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {
-            Experts::Hybrid(experts) if index < self.cfg.layers && experts.local_layer(index) =>
+            Experts::Hybrid(experts) if index < self.cfg.layers && self.card_layer(index) =>
                 experts.local.as_ref().context("Qwen resident expert owner")?.wire(),
             Experts::Hybrid(experts) if index == self.cfg.layers =>
                 experts.mtp.as_ref().is_some_and(MtpExperts::wire),
@@ -6478,16 +6494,14 @@ impl<'a> Qwen4Engine<'a> {
         let phase = if decode { UsagePhase::Decode } else { UsagePhase::Prefill };
         match self.experts.as_ref().context("MoE layer without experts")? {
             Experts::Hybrid(experts) if index < self.cfg.layers => {
-                if !experts.local_layer(index) {
+                if !self.card_layer(index) {
                     if decode && self.active_owner.get() == 0 {
-                        if let Some((bitset_off, skip_spark)) = experts
+                        if let Some((bitset_off, _)) = experts
                             .partial
                             .as_ref()
                             .and_then(|p| p.borrow().layer_entry(index))
                         {
-                            return self.moe_experts_partial_decode(
-                                experts, w, index, t, rows, bitset_off, skip_spark,
-                            );
+                            return self.moe_experts_partial_decode(experts, w, index, t, rows, bitset_off);
                         }
                     }
                     let mut link = self.spark_link(0).context("Qwen remote layer has no landing link")?.borrow_mut();
@@ -6717,11 +6731,10 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
-    /// Decode-only `#1576` partial-layer expert dispatch on GPU 0:
-    /// - When `skip_spark == true` (100% resident in partial cache), runs full RTX Whole locally.
-    /// - Otherwise splits routes by residency bitset, launches a masked Spark decode wave for cold
-    ///   experts, overlaps GPU 0 shared + RTX hot execution into `hot_plus_shared`, and reduces
-    ///   landed Spark cold replies with `hot_plus_shared` into `delta`.
+    /// Decode-only `#1576` expert dispatch on GPU 0 of a layer that the cache holds in part: splits
+    /// routes by residency bitset, launches a masked Spark decode wave for cold experts, overlaps
+    /// GPU 0 shared + RTX hot execution into `hot_plus_shared`, and reduces landed Spark cold
+    /// replies with `hot_plus_shared` into `delta`.
     #[allow(clippy::too_many_arguments)]
     fn moe_experts_partial_decode(
         &self,
@@ -6731,7 +6744,6 @@ impl<'a> Qwen4Engine<'a> {
         t: usize,
         rows: Scalar,
         bitset_off: usize,
-        skip_spark: bool,
     ) -> Result<()> {
         let h = self.cfg.hidden;
         let local = experts
@@ -6741,40 +6753,6 @@ impl<'a> Qwen4Engine<'a> {
         let LocalRouted::Whole(whole) = local else {
             anyhow::bail!("Qwen partial expert cache requires Whole RTX owner");
         };
-        if skip_spark {
-            self.shared(w, &self.weights.layers[index], rows)?;
-            self.exchange_window(index, true, true)?;
-            let input = self.routed_input(w, local);
-            let routes = crate::shared::experts::rtx::Routes {
-                ids: w.route_ids.buffer.ptr,
-                weights: w.route_weights.buffer.ptr,
-            };
-            let mut whole_aborted = false;
-            // SAFETY: complete layer resident in single-card Whole arena on GPU 0's serialized stream.
-            let res = unsafe {
-                whole.enqueue_phase(
-                    UsagePhase::Decode,
-                    index,
-                    t,
-                    input,
-                    routes,
-                    w.live_buffer(&w.shared, h * 2),
-                    w.live_buffer(&w.delta, h * 2),
-                    self.execution_stream(),
-                    &mut || {
-                        whole_aborted = true;
-                    },
-                )
-            };
-            if res.is_err() && whole_aborted {
-                crate::shared::decode_graph::fatal_drain(
-                    self.shutdown_submission(),
-                    "Qwen partial whole abort",
-                );
-            }
-            return res;
-        }
-
         let (rtx_ids_slice, cold_masks_slice, hot_shared_slice, bitset_ptr) = {
             let partial = experts
                 .partial
@@ -6933,6 +6911,7 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             None
         };
+        self.read_card_layers();
         let step_result = (|| -> Result<()> {
             if self.decode_workspace.borrow().is_none() {
                 *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true, self.decode_rows)?);

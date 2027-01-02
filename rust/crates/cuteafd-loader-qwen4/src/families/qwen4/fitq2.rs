@@ -2209,10 +2209,20 @@ pub struct ProgramBankVerification {
     /// (empty when no external DFlash2 drafter is attached).
     pub draft_programs: Vec<String>,
     pub resolved_prefill: ResolvedFitq2Prefill,
+    /// What the card prefills a layer with whose every expert it holds, pinned or completed by the expert cache. None if it
+    /// holds no experts, or the installed programs can't.
+    pub card_prefill: Option<Policy>,
     /// Option-C routed expert tile storage order declared by every verified RTX/Spark manifest.
     pub tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     /// Verified dense-core projection/head scratch and stage charges from `PROGRAMS.json`.
     pub core_charges: CoreCharges,
+}
+
+impl ProgramBankVerification {
+    /// What the card's expert programs run for prefill. The workspace for decode has none of its own.
+    pub fn card_prefill_for(&self, prefills: bool) -> Result<Policy> {
+        if prefills { self.card_prefill.context("the card has no expert programs for prefill") } else { Ok(Policy::Exact) }
+    }
 }
 
 /// Optional external DFlash2 drafter descriptor validated alongside the target FITQ 2.0
@@ -2615,19 +2625,39 @@ pub fn verify_program_bank_with_draft_and_swap(
     }
     let dense_core_programs = core_charges.programs.clone();
 
-    if check_rtx_routed {
-        // Every program this launch binds is the kernel its capacity needs.
-        for cap in rtx_programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), rtx_rows)? {
-            let export = rtx_programs.export(cap);
-            let value = rtx_layout.check_installed(&rtx_dir, &export, cap, rtx_programs.slot_kernel(cap), &mut resolved_tile_order)?;
-            rtx_programs.check_export(cap, &value).with_context(|| rtx_dir.join(export).display().to_string())?;
+    // Every program this launch binds is the kernel its capacity needs.
+    let check_rtx_programs = |programs: fitq_decode::RoutedPrograms, rows, tile_order: &mut TileOrder| -> Result<()> {
+        for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), rows)? {
+            let export = programs.export(cap);
+            let value = rtx_layout.check_installed(&rtx_dir, &export, cap, programs.slot_kernel(cap), tile_order)?;
+            programs.check_export(cap, &value).with_context(|| rtx_dir.join(export).display().to_string())?;
         }
-        rtx_layouts.push(rtx_part0.layout_name);
+        Ok(())
+    };
+    if check_rtx_routed {
+        check_rtx_programs(rtx_programs, rtx_rows, &mut resolved_tile_order)?;
+        rtx_layouts.push(rtx_part0.layout_name.clone());
     }
 
     let tile_order = resolved_tile_order.get().context(
         "Qwen4 MoE FITQ 2.0 program bank verified zero RTX/Spark routed manifests",
     )?;
+
+    // The expert cache may complete layers, which then prefill like pinned ones. Where the installed programs can't do that, it
+    // completes none, which is no reason to refuse the launch.
+    let card_prefill = if topology.onboard_layers > 0 {
+        Some(resolved_prefill.rtx_routed)
+    } else if check_rtx_routed {
+        let pinned = Qwen4Fitq2Topology { onboard_layers: 1, ..topology.clone() };
+        let prefill = || -> Result<Policy> {
+            let prefill = resolve_bank_prefill_policy(catalog, &pinned, Some(&pkg_root), &capacities, request, spark_reply)?.rtx_routed;
+            let mut tile_order = resolved_tile_order;
+            rtx_layout.check_bank(&rtx_dir, &capacities, prefill, &mut tile_order)?;
+            check_rtx_programs(pinned.routed_programs(catalog.routed, prefill), topology.bound_rows(), &mut tile_order)?;
+            Ok(prefill)
+        };
+        prefill().inspect_err(|why| tracing::info!("Qwen4 MoE: the expert cache completes no layer, because the card can't prefill one: {why:#}")).ok()
+    } else { None };
 
     Ok(ProgramBankVerification {
         package_name: pkg_name,
@@ -2638,6 +2668,7 @@ pub fn verify_program_bank_with_draft_and_swap(
         compact_stage_programs,
         draft_programs,
         resolved_prefill,
+        card_prefill,
         tile_order,
         core_charges,
     })

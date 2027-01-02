@@ -4094,8 +4094,10 @@ impl Opened {
         };
 
         let mut reported_parts = vec![("core", live_fitq2.bank.resolved_prefill.core)];
-        if live_fitq2.topology.onboard_layers > 0 {
-            reported_parts.push(("rtx", live_fitq2.bank.resolved_prefill.rtx_routed));
+        use cuteafd_loader_placement::placement::expert_cache::CacheWorkspace;
+        let cache_prefills = partial_expert_cache.as_ref().is_some_and(|cache| CacheWorkspace::of(cache) == CacheWorkspace::Prefill);
+        if live_fitq2.topology.onboard_layers > 0 || cache_prefills {
+            reported_parts.push(("rtx", live_fitq2.bank.card_prefill_for(true)?));
         }
         if let Some(spark_pol) = live_fitq2.bank.resolved_prefill.spark_routed {
             reported_parts.push(("sparks", spark_pol));
