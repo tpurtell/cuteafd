@@ -209,7 +209,19 @@ pub(in crate::shared::experts::service::pool) fn check(
         ] {
             assert!(worker.reserve_return(invalid).is_err(), "{invalid:?}");
         }
-        credits.push(worker.reserve_return(key)?);
+        if i == 0 {
+            let other = Return {
+                id: PromotionId(22),
+                ..key
+            };
+            let pending = worker.reserve_return(other)?;
+            assert_eq!(pending.slot.slot_generation, 2);
+            worker.cancel_unposted(pending)?;
+            assert!(worker.reserve_return(other).is_err());
+        }
+        let permit = worker.reserve_return(key)?;
+        assert_eq!(permit.slot.slot_generation, if i == 0 { 3 } else { 2 });
+        credits.push(permit);
         assert!(worker.reserve_return(key).is_err());
         assert!(worker.poll_return(key).is_err());
         let mut original = vec![0; stride as usize];
@@ -226,18 +238,23 @@ pub(in crate::shared::experts::service::pool) fn check(
     for card in &mut plan.cards {
         card.expert_id = key.victim;
     }
-    let mut stale = credits.clone();
-    stale[1].session += 1;
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].mr_generation += 1;
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].digest.clear();
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].key.id = PromotionId(24);
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
+    let saved = credits[1].slot;
+    for change in [
+        |s: &mut super::Reservation| s.session += 1,
+        |s| s.mr_generation += 1,
+        |s| s.slot_generation -= 1,
+        |s| s.bundle.fc1_local += 1,
+        |s| s.bundle.fc2_local += 1,
+        |s| s.key.id = PromotionId(24),
+    ] {
+        change(&mut credits[1].slot);
+        assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+        credits[1].slot = saved;
+    }
+    let digest = credits[1].digest;
+    credits[1].digest = "";
+    assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+    credits[1].digest = digest;
     credits.swap(0, 1);
     assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
     credits.swap(0, 1);
@@ -337,7 +354,12 @@ pub(in crate::shared::experts::service::pool) fn check(
     if fail_drain {
         fixture.configure_pack(library, 0, 1)?;
     }
+    for (worker, permit) in workers.iter_mut().zip(credits) {
+        assert!(worker.cancel_unposted(permit).is_err());
+    }
     drop(workers);
+    assert_eq!(a.slots.available(), !fail_drain);
+    assert_eq!(b.slots.available(), !fail_drain);
     drop(servers);
     drop((a, b));
     if fail_drain {
