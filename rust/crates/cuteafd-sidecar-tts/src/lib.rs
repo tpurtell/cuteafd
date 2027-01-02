@@ -8,6 +8,7 @@
 pub mod config;
 pub mod serve;
 pub mod spark;
+pub mod speaker;
 pub mod splitter;
 pub mod tokenizer;
 pub mod weights;

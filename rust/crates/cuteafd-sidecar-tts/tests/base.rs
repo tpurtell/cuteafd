@@ -207,3 +207,60 @@ fn pack_real_speaker_prefix() {
         assert!(arena[start..start + hi - lo] == source[lo..hi], "{name}");
     }
 }
+
+/// BASE_FRONTEND_ORACLE contains paired 24 kHz mono F32LE *.pcm and
+/// *.expected files from Qwen3TTS.extract_speaker_embedding immediately
+/// before its BF16 cast. Emit *.native for downstream embedding comparison.
+#[test]
+#[ignore = "requires real audio and upstream Qwen3-TTS log-mels"]
+fn speaker_frontend_oracle() {
+    use cuteafd_sidecar_tts::speaker::SpeakerFrontend;
+    use std::{env, fs, path::PathBuf};
+
+    fn read(path: &Path) -> Vec<f32> {
+        let data = fs::read(path).unwrap();
+        assert_eq!(data.len() % 4, 0);
+        data.chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    }
+
+    let dir = PathBuf::from(env::var_os("BASE_FRONTEND_ORACLE").unwrap());
+    let frontend = SpeakerFrontend::default();
+    let mut count = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "pcm") {
+            continue;
+        }
+        let mut pcm = read(&path);
+        let expected = read(&path.with_extension("expected"));
+        let frames = frontend.extract(&pcm, 24_000).unwrap();
+        let actual = frames.as_flattened();
+        assert_eq!(actual.len(), expected.len());
+        let mut max_err = 0_f32;
+        let mut sum_sq = 0_f64;
+        for (&value, reference) in actual.iter().zip(expected) {
+            let error = (value - reference).abs();
+            max_err = max_err.max(error);
+            sum_sq += f64::from(error).powi(2);
+        }
+        let rms = (sum_sq / actual.len() as f64).sqrt();
+        eprintln!("{} max={max_err} rms={rms}", path.display());
+        assert!(max_err < 0.005 && rms < 5e-5);
+        fs::write(
+            path.with_extension("native"),
+            actual
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(frontend.extract(&pcm, 16_000).is_err());
+        assert!(frontend.extract(&pcm[..1279], 24_000).is_err());
+        pcm[0] = f32::NAN;
+        assert!(frontend.extract(&pcm, 24_000).is_err());
+        count += 1;
+    }
+    assert!(count > 0);
+}
