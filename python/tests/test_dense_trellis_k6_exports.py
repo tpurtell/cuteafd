@@ -995,7 +995,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     assert all(p.get("fitq_abi") == 1 for _, p in live_linears)
 
     # 3. Combined qwen4moe + glimmer build with live_families=("glimmer",):
-    #    Glimmer's 10 input *_live twins inherit exact combined owners (K=2048 -> N=8192,
+    #    Glimmer's 10 unstacked input *_live twins inherit exact combined owners (K=2048 -> N=8192,
     #    K=4096 -> N=6656, K=6656 -> N=19968) and counter_owner parity matches exact entries.
     comb_families = ("qwen4moe", "glimmer")
     comb_work = [("dense_trellis_k6", *item) for item in module["programs"](families=comb_families, input_dtype="bf16")]
@@ -1006,7 +1006,13 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     )
     comb_live = {s: (o, p) for _, s, o, p, _ in comb_work if s.endswith("_live")}
     comb_exact = {s: (o, p) for _, s, o, p, _ in comb_work if not s.endswith("_live")}
-    assert len(comb_live) == 30  # 10 inputs + 20 Glimmer cores (zero Qwen4-only live entries)
+    # Glimmer adds 4 stack inputs, 4 stacked cores and 2 codebook-independent outputs.
+    assert len(comb_live) == 40
+    assert not any("qwen4moe" in stem for stem in comb_live)
+    for stack in comb_manifest["a8_decode_stacks"]:
+        if stack["output_program"].startswith("trellis_output_glimmer_"):
+            for key in ("input_program", "core_program", "output_program"):
+                assert stack[key] + "_live" in comb_live
     assert comb_live["trellis_input_k2048_fitq_q4k6_a8_decode_live"][1]["output_features"] == 8192
     assert comb_live["trellis_input_k4096_fitq_q4k6_a8_decode_live"][1]["output_features"] == 6656
     assert comb_live["trellis_glimmer_o_tp2_fitq_q4k6_a8_decode_live"][1]["counter_owner"] is False
@@ -1176,7 +1182,7 @@ def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_def
     assert {stem for stem, abi in bound.items() if abi == 1} == {item[1] for item in cores} | {s["core_program"] for s in stacks}, \
         "cores read the checkpoint's row scales"
 
-    # Default (a8_families=None) on glimmer adds Muse-Glimmer's 20 #1111 prequant cores + 10 input steps
+    # Default (a8_families=None) on glimmer adds Muse-Glimmer's 20 #1111 prequant cores + 10 input steps plus planar stacks
     # (K in {2048, 4096, 6656, 9984, 19968}; K=6656 owner N=19968).
     glimmer_work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glimmer",), input_dtype="bf16")]
     glimmer_manifest = {"row_policies": module["row_policies"](("glimmer",))}
@@ -1185,12 +1191,21 @@ def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_def
     g_added = glimmer_work[len(glimmer_exact):]
     g_inputs = {item[1]: item for item in g_added if item[2] == "trellis_input_fitq_a8_decode"}
     g_cores = [item for item in g_added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
-    assert len(g_inputs) == 10 and len(g_cores) == 20
+    g_stacks = glimmer_manifest["a8_decode_stacks"]
+    assert len(g_inputs) == 14 and len(g_cores) == 20
+    assert len(g_stacks) == 4
+    assert {(s["stack"], s["codebook"]) for s in g_stacks} == {
+        (name, book) for name in ("qkv_gate", "qkv_gate_tp2") for book in ("fitq_q4k6", "fitq_plain8")
+    }
+    for stack in g_stacks:
+        assert stack["planar"] is True
+        assert g_inputs[stack["input_program"]][3]["output_features"] == sum(stack["output_widths"])
     assert g_inputs["trellis_input_k6656_fitq_q4k6_a8_decode"][3]["output_features"] == 19968
-    assert glimmer_manifest["a8_decode_stacks"] == []
     module["bind_fitq_abi"](glimmer_work, glimmer_manifest)
     g_bound = {item[1]: item[3].get("fitq_abi") for item in glimmer_work[len(glimmer_exact):]}
-    assert {stem for stem, abi in g_bound.items() if abi == 1} == {item[1] for item in g_cores}
+    assert {stem for stem, abi in g_bound.items() if abi == 1} == (
+        {item[1] for item in g_cores} | {s["core_program"] for s in g_stacks}
+    )
 
 
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
