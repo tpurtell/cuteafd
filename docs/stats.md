@@ -81,4 +81,4 @@ Every recording point uses relaxed atomic `fetch_add` only — no allocation, no
 - `families/deepseek_v41/v41_native_serve/scheduler.rs` + `queue.rs`:
   - `record_decode_call`: 3–4 relaxed adds per `P::decode_round` call; reuses `cycle` when prefills are waiting (takes one `Instant::now()` per multi-round `P::decode_round` call when no prefill is waiting).
   - `record_prefill_queue_wait`: 1 relaxed add once per admitted prompt at its first chunk.
-  - `time_idle_wait`: runs only when `busy_slots == 0` and blocked in `receive.blocking_recv()`.
+  - `time_idle_wait`: runs only when `busy_slots == 0` and asleep in `IdleArms::receive`; work on the expert map between two waits is not counted.

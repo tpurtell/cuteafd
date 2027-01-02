@@ -1,5 +1,6 @@
 //! The hold of a decode round on the expert map (`EXPERT_SWAP_BOUNDARY=on`), one for every way to run a round.
 use super::*;
+use crate::shared::experts::cache::{Boundary, Next};
 
 /// From before the draft until after the commit or the discard the map stays as it is, so that a drafted row has the bits
 /// of plain decode. However the round ends, the hold ends with it.
@@ -40,6 +41,11 @@ impl<'t, 'a, P: VerificationTarget<'a>> ExpertRound<'t, 'a, P> {
     pub(super) fn release(&mut self) {
         if std::mem::take(&mut self.held) { P::end_online_round(self.transport); }
     }
+}
+
+/// `at` on the expert map while no request is served. An error leaves no provable map: it ends the server, as one behind a round does.
+pub(super) fn at_idle<'a, P: VerificationTarget<'a>>(transport: &mut P::Transport, at: Boundary) -> Result<Next> {
+    P::experts(transport).at_expert_boundary(at).map_err(|error| error.context(lanes::UnprovenDrain))
 }
 
 impl<'a, P: VerificationTarget<'a>> ExpertRound<'_, 'a, P> {

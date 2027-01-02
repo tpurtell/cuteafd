@@ -4,7 +4,7 @@ use crate::families::deepseek_v41::v41_target_pass::VerificationTarget;
 use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
 mod expert_round;
-use expert_round::ExpertRound;
+use expert_round::{at_idle, ExpertRound};
 pub(super) mod map_lossless;
 mod admission;
 mod queue;
@@ -15,6 +15,8 @@ pub(super) mod round_failure;
 mod round_failure;
 #[cfg(test)]
 mod paging_tests;
+#[cfg(test)]
+mod idle_tests;
 pub(super) mod stall;
 pub mod layout;
 use layout::ServingTarget;
@@ -27,7 +29,7 @@ use super::console;
 use crate::shared::loop_abort::LoopAbort;
 use crate::shared::qwen::scheduler::{plan_verification, settle_verification, CommitPlan, SelectedMember, VerifiedMember,
     Prompt, RoundSamplingPath, VerifyBackend, VerifyExecution, VerifyMember};
-use crate::shared::serve::lanes;
+use crate::shared::{idle::{IdleArms, IdleEvent}, serve::lanes};
 use crate::shared::token_io::{RowSelect, SelectBatch, TracedSelectBatch};
 
 #[cfg(test)]
@@ -1343,14 +1345,15 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                             active.iter().flatten().filter(|r| r.stalled).count(), active.iter().flatten().count());
                         stats_published = Instant::now();
                     }
-                    // Idle is exactly this wait: nothing admitted, nothing queued.
-                    let received = crate::shared::phase_stats::GLOBAL.time_idle_wait(|| {
-                        if turn.is_active() {
-                            turn.receive(runtime, receive)
-                        } else {
-                            Ok(receive.blocking_recv())
+                    // Idle is exactly this wait: nothing admitted, nothing queued. Expert moves go on meanwhile. With paging there
+                    // is one decode lane, whose transport has the map.
+                    let received = loop {
+                        let mut arms = IdleArms::default();
+                        arms.at_expert_boundaries(receive, |at| at_idle::<P>(first_transport, at))?;
+                        if let IdleEvent::Job(job) = crate::shared::phase_stats::GLOBAL.time_idle_wait(|| arms.receive(&turn, runtime, receive))? {
+                            break job;
                         }
-                    })?;
+                    };
                     match received {
                         Some(job) => {
                             stall::mark(stall::Phase::Admission, 1);
@@ -3701,7 +3704,7 @@ mod sampling_tests {
 
     /// `/v1/stats` is refreshed by a throttled (1 s) publish in the serve loop.
     /// When the last prompt finishes less than 1 s after that publish, the loop
-    /// blocks in `receive.blocking_recv()` with nothing admitted and the stats
+    /// sleeps in `IdleArms::receive` with nothing admitted and the stats
     /// keep the old non-zero `prefill_queue.prefilling` until the next request
     /// arrives. Going idle must publish the serving stats, as it already pushes
     /// the console gauges.
@@ -3710,7 +3713,7 @@ mod sampling_tests {
         let source = include_str!("scheduler.rs");
         let code = source.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
         let start = code.find("// Going idle: publish final occupancy").expect("the idle site");
-        let idle = &code[start..start + code[start..].find("receive.blocking_recv()").expect("the idle wait")];
+        let idle = &code[start..start + code[start..].find("arms.receive(").expect("the idle wait")];
         assert!(idle.contains("stats.lock()") && idle.contains("serving_stats("),
             "going idle must publish the serving stats (prefill_queue.prefilling stays stale otherwise): {idle}");
         // Finding 1 & 2 + Review #4844 contracts: decode-round offer() runs before

@@ -2,6 +2,7 @@
 use crate::shared::memory::Tag;
 use super::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
+use crate::shared::experts::cache::{Boundary, Next};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_transport::expert::{SparkExperts, V41_PARTIAL_ROW_BYTES};
 
@@ -235,6 +236,10 @@ pub struct NativeTp4Wave<'a> {
     watch: PagingWatch,
 }
 
+/// Gets the half, the expert map (`None` without online swaps), when the server comes back, and the number of decode steps so far.
+#[cfg(test)]
+pub(crate) type IdleWatch = Box<dyn FnMut(Boundary, Option<&crate::shared::experts::cache::OnlineStepDriver<'_>>, &Next, usize)>;
+
 /// What the tests of expert paging see and break at the step boundaries.
 #[cfg(test)]
 #[derive(Default)]
@@ -247,8 +252,10 @@ struct PagingWatch {
     pump_pause: std::time::Duration,
     /// Pins on the expert map, and its epoch, at every transfer pump, step start and step end.
     pins: Vec<(usize, u64)>,
-    /// The next boundary operation that fails: `pump` or `tick`.
+    /// The next boundary operation that fails: `pump`, `tick`, or a half of the idle boundary, `idle` or `order`.
     fail: Option<&'static str>,
+    /// Called behind every boundary of an idle server.
+    idle: Option<IdleWatch>,
 }
 
 impl<'a> NativeTp4Wave<'a> {
@@ -527,6 +534,14 @@ impl<'a> NativeTp4Wave<'a> {
         ensure!(self.watch.fail.take_if(|fail| *fail == operation).is_none(), "injected {operation} failure");
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn watch_idle(&mut self, watch: Option<IdleWatch>) { self.watch.idle = watch; }
+    #[cfg(test)]
+    fn see_idle(&mut self, at: Boundary, next: &Next) {
+        let (Some(mut watch), steps) = (self.watch.idle.take(), self.watch.requests.len()) else { return };
+        watch(at, self.online_experts().ok().as_deref(), next, steps);
+        self.watch.idle = Some(watch);
+    }
     /// The device range the mock Sparks' replies land in.
     #[cfg(test)]
     pub(crate) fn mock_intake(&self) -> Option<CuteafdDeviceBuffer> {
@@ -665,6 +680,15 @@ impl<'a> NativeTp4Wave<'a> {
             partial.tick()?;
         }
         Ok(())
+    }
+    /// What an idle server does with the online expert map at `at`, and when it comes back. Nothing without one.
+    pub fn at_expert_boundary(&mut self, at: Boundary) -> Result<Next> {
+        #[cfg(test)]
+        self.fail_injected(if at == Boundary::Idle { "idle" } else { "order" })?;
+        let next = at.run(self.partial.as_mut().and_then(crate::shared::experts::cache::PartialExpertCache::online_mut))?;
+        #[cfg(test)]
+        self.see_idle(at, &next);
+        Ok(next)
     }
     pub fn drain_online_repack_shutdown(&self) -> Result<()> {
         if let Some(partial) = self.partial.as_ref() {

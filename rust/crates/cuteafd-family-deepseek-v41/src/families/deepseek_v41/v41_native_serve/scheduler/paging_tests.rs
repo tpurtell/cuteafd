@@ -323,6 +323,24 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
     Ok(())
 }
 
+/// The arguments of a server with one decode lane, whose tokenizer is written to `directory`.
+pub(super) fn server_args(directory: &std::path::Path) -> Result<crate::cli::NativeServeArgs> {
+    std::fs::write(directory.join("tokenizer.json"), r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
+    let argv = ["cuteafd", "serve-native", "--snapshot", directory.to_str().unwrap(), "--native-lib", "/native.so",
+        "--concurrency", "2", "--decode-lanes", "1", "--max-context-tokens", "512"];
+    let crate::cli::Commands::ServeNative(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv)?.command else { unreachable!() };
+    Ok(args)
+}
+
+/// A request for `tokens` tokens, of which the prefill gives the first and every decode step another one.
+pub(super) fn server_request(tokens: usize) -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
+    let (request, output, _) = round_failure::tests::active_fixture(1, 0);
+    let mut job = request.job;
+    job.max_tokens = tokens;
+    job.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![0, 2, 3, 4, 5]), cold: true, record_rows: tokens + 1, ..Default::default() }));
+    (job, output)
+}
+
 /// A server from its start to its end, with one request: `on` lets the rule decide, `static` has no rule, and both answer the same.
 #[test]
 fn a_server_lets_the_rule_decide_with_swaps_and_has_none_with_a_fixed_map() -> Result<()> {
@@ -331,15 +349,8 @@ fn a_server_lets_the_rule_decide_with_swaps_and_has_none_with_a_fixed_map() -> R
         on_pass_with(with, |rig| {
             let mut slots = prefill_slots(rig)?;
             let directory = tempfile::tempdir()?;
-            std::fs::write(directory.path().join("tokenizer.json"),
-                r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
-            let argv = ["cuteafd", "serve-native", "--snapshot", directory.path().to_str().unwrap(), "--native-lib", "/native.so",
-                "--concurrency", "2", "--decode-lanes", "1", "--max-context-tokens", "512"];
-            let crate::cli::Commands::ServeNative(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv)?.command else { unreachable!() };
-            let (request, mut output, _) = round_failure::tests::active_fixture(1, 0);
-            let mut job = request.job;
-            job.max_tokens = 5;
-            job.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![0, 2, 3, 4, 5]), cold: true, record_rows: 6, ..Default::default() }));
+            let args = server_args(directory.path())?;
+            let (job, mut output) = server_request(5);
             let (submit, mut receive) = mpsc::channel(1);
             submit.try_send(job).map_err(|_| anyhow::anyhow!("full queue"))?;
             // The server ends after this request.

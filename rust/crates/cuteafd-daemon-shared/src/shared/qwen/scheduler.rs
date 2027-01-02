@@ -7,7 +7,7 @@ use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, EncoderClient, MediaKeys, RequestMedia};
 use cuteafd_ffi::NativeLibrary;
-use crate::shared::{experts::cache::{Boundary, Next}, prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
+use crate::shared::{experts::cache::{Boundary, Next}, idle::{IdleArms, IdleEvent}, prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
 use std::{cell::RefCell, path::Path};
 
 #[derive(Debug, Clone, Copy)]
@@ -1219,69 +1219,6 @@ mod verify_tests {
     }
 }
 
-/// What ended the wait of a scheduler that serves no request.
-#[derive(Debug, PartialEq)]
-enum IdleEvent<T> {
-    /// `None` once every sender is gone.
-    Job(Option<T>),
-    Stopped,
-    Elastic,
-    Experts,
-}
-
-/// What a scheduler that serves no request waits for besides the next one. An arm that is absent never ends the wait.
-#[derive(Default)]
-struct IdleArms<'w> {
-    /// The elastic KV pool's ring, and how often it wants to be polled without one.
-    elastic: Option<(&'w tokio::sync::Notify, Duration)>,
-    /// A sidecar's stop signal.
-    stop: Option<(&'w std::sync::atomic::AtomicBool, &'w tokio::sync::Notify)>,
-    /// The online expert map.
-    experts: Next,
-}
-
-impl IdleArms<'_> {
-    fn only_a_request(&self) -> bool { self.elastic.is_none() && self.stop.is_none() && self.experts.is_empty() }
-
-    /// A request goes before everything that rings at the same time; only a stop that was signalled before the wait goes before
-    /// it. A ring that loses is kept for the next wait.
-    async fn wait<T>(&self, receive: &mut tokio::sync::mpsc::Receiver<T>) -> IdleEvent<T> {
-        async fn after(time: Option<Duration>) {
-            match time {
-                Some(time) => tokio::time::sleep(time).await,
-                None => std::future::pending().await,
-            }
-        }
-        let never = tokio::sync::Notify::new();
-        let stopped = self.stop.map_or(&never, |(_, notify)| notify).notified();
-        tokio::pin!(stopped);
-        if let Some((flag, _)) = self.stop {
-            stopped.as_mut().enable();
-            #[cfg(test)]
-            TEST_STOP_WAIT_HOOKS.with(|cell| {
-                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_enabled.take()) {
-                    cb();
-                }
-            });
-            if flag.load(std::sync::atomic::Ordering::Acquire) { return IdleEvent::Stopped; }
-        }
-        let event = async {
-            tokio::select! {
-                biased;
-                job = receive.recv() => IdleEvent::Job(job),
-                _ = stopped => IdleEvent::Stopped,
-                _ = self.elastic.map_or(&never, |(wakeup, _)| wakeup).notified() => IdleEvent::Elastic,
-                _ = self.experts.wake.as_deref().unwrap_or(&never).notified() => IdleEvent::Experts,
-                _ = after(self.elastic.map(|(_, every)| every)) => IdleEvent::Elastic,
-                _ = after(self.experts.again) => IdleEvent::Experts,
-            }
-        };
-        #[cfg(test)]
-        let event = await_with_pending_handshake(event);
-        event.await
-    }
-}
-
 /// Serving statistics for `/v1/stats`.
 /// While the scheduler is busy, `/v1/stats` is rebuilt when an admission, retirement or stall
 /// changes its request counts and otherwise at most every [`PUBLISH_INTERVAL`]: building it
@@ -1375,7 +1312,7 @@ mod readiness_tests {
         let (before_wait, idle) = schedule.split_once("let job = if !busy && media.is_empty() {").unwrap();
         assert!(before_wait.contains("publish(stats, requests, generated_total,"));
         let idle = idle.split_once("receive.try_recv()").unwrap().0;
-        assert!(idle.split_once("engine.poll_idle()?;").unwrap().1.contains("turn.receive("));
+        assert!(idle.split_once("engine.poll_idle()?;").unwrap().1.contains("arms.receive(&turn,"));
     }
 
     #[test]
@@ -2393,36 +2330,6 @@ fn resolve_scheduler_gpu_turn(
         (Some(enc_turn), None) => Some(enc_turn),
         (None, explicit_turn) => explicit_turn,
     }
-}
-
-#[cfg(test)]
-struct TestStopWaitHooks {
-    on_enabled: Option<Box<dyn FnOnce()>>,
-    on_pending: Option<Box<dyn FnOnce()>>,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_STOP_WAIT_HOOKS: RefCell<Option<TestStopWaitHooks>> = const { RefCell::new(None) };
-}
-
-#[cfg(test)]
-async fn await_with_pending_handshake<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::pin!(fut);
-    let mut signaled = false;
-    std::future::poll_fn(|cx| {
-        let poll = fut.as_mut().poll(cx);
-        if poll.is_pending() && !signaled {
-            signaled = true;
-            TEST_STOP_WAIT_HOOKS.with(|cell| {
-                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_pending.take()) {
-                    cb();
-                }
-            });
-        }
-        poll
-    })
-    .await
 }
 
 /// Retiring request capture (`Turn`, finished `Prompt`, or cancelled-prefill `park_media`)
@@ -3497,24 +3404,13 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             engine.poll_idle()?;
                             let received = loop {
                                 if elastic_wakeup.is_some() { engine.poll_elastic_vmm(cache, family)?; }
-                                let mut experts = Next::default();
-                                for at in [Boundary::Idle, Boundary::Order] {
-                                    // A request that is here already goes first, and a server that ends moves nothing more: an error there
-                                    // would make a failure of it.
-                                    let ends = receive.is_closed() || elastic_stop_signal.as_ref()
-                                        .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
-                                    if ends || !receive.is_empty() { break; }
-                                    experts = engine.at_expert_boundary(at)?;
-                                }
-                                let arms = IdleArms {
+                                let mut arms = IdleArms {
                                     elastic: elastic_wakeup.as_deref().map(|wakeup| (wakeup, elastic_idle_interval.unwrap_or(Duration::from_secs(1)))),
                                     stop: elastic_stop_signal.as_ref().map(|(flag, notify)| (&**flag, &**notify)),
-                                    experts,
+                                    experts: Next::default(),
                                 };
-                                let mut wait = || match arms.only_a_request() {
-                                    true => turn.receive(&runtime, receive).map(IdleEvent::Job),
-                                    false => turn.receive_select(&runtime, arms.wait(receive)),
-                                };
+                                arms.at_expert_boundaries(receive, |at| engine.at_expert_boundary(at))?;
+                                let mut wait = || arms.receive(&turn, &runtime, receive);
                                 let event = match console::is_sidecar_scope() {
                                     true => wait()?,
                                     false => crate::shared::phase_stats::GLOBAL.time_idle_wait(wait)?,
@@ -7568,6 +7464,7 @@ mod loop_abort_tests {
 #[cfg(test)]
 mod probed_decode_tests {
     use super::*;
+    use crate::shared::idle::{TestStopWaitHooks, TEST_STOP_WAIT_HOOKS};
     use crate::shared::memory::device::{Allocation, Device, Stream};
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     use cuteafd_core::memory_layout::Tag;
@@ -10473,54 +10370,6 @@ mod probed_decode_tests {
             server.join().unwrap().unwrap();
             assert_eq!(ordered.load(std::sync::atomic::Ordering::Acquire), 2);
         });
-        Ok(())
-    }
-
-    /// Which arm ends an idle wait when several could, and that a ring that loses is kept.
-    #[test]
-    fn an_idle_wait_ends_with_the_request_first_and_only_by_arms_it_has() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::sync::Notify;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let soon = Duration::from_millis(1);
-        let wait = |arms: &IdleArms<'_>, rx: &mut mpsc::Receiver<u32>| runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(100), arms.wait(rx)).await.ok()
-        });
-        let (tx, mut rx) = mpsc::channel::<u32>(4);
-
-        let none = IdleArms::default();
-        assert!(none.only_a_request());
-        assert_eq!(wait(&none, &mut rx), None, "sleeps on");
-
-        let (elastic, experts) = (Notify::new(), Arc::new(Notify::new()));
-        let arms = IdleArms { elastic: Some((&elastic, Duration::from_secs(60))), stop: None, experts: Next { wake: Some(Arc::clone(&experts)), again: None } };
-        assert!(!arms.only_a_request());
-        elastic.notify_one();
-        experts.notify_one();
-        tx.blocking_send(7)?;
-        assert_eq!([wait(&arms, &mut rx), wait(&arms, &mut rx), wait(&arms, &mut rx), wait(&arms, &mut rx)],
-            [Some(IdleEvent::Job(Some(7))), Some(IdleEvent::Elastic), Some(IdleEvent::Experts), None]);
-
-        // The timers.
-        let arms = IdleArms { experts: Next { wake: Some(Arc::clone(&experts)), again: Some(soon) }, ..Default::default() };
-        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Experts));
-        let arms = IdleArms { elastic: Some((&elastic, soon)), ..Default::default() };
-        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Elastic));
-
-        // A stop before the wait goes even before a request, which stays in the queue; one during it ends it.
-        let (flag, stop) = (AtomicBool::new(true), Notify::new());
-        let arms = IdleArms { stop: Some((&flag, &stop)), experts: Next { wake: Some(Arc::clone(&experts)), again: None }, ..Default::default() };
-        experts.notify_one();
-        tx.blocking_send(8)?;
-        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Stopped));
-        flag.store(false, Ordering::Release);
-        assert_eq!([wait(&arms, &mut rx), wait(&arms, &mut rx)], [Some(IdleEvent::Job(Some(8))), Some(IdleEvent::Experts)]);
-        let (event, ()) = runtime.block_on(async { tokio::join!(arms.wait(&mut rx), async { stop.notify_waiters() }) });
-        assert_eq!(event, IdleEvent::Stopped);
-
-        // Closed: at once, although a transfer could still ring.
-        drop(tx);
-        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Job(None)));
         Ok(())
     }
 

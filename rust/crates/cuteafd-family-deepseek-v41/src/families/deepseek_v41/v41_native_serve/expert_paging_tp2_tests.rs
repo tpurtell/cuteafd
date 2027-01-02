@@ -4,7 +4,7 @@
 //! there, not by its id. An expert that the Sparks compute counts as both halves.
 use super::{
     expert_paging_swap_fixture::{half_from_disk, on_the_card, sparks_for, write_watched, WATCHED},
-    expert_paging_tests::{build_live_rows_fixture, full_synthetic_v41_fitq2, write_sparse_v41_routed_fitq2, SPARKS},
+    expert_paging_tests::{full_synthetic_v41_fitq2, write_sparse_v41_routed_fitq2, SPARKS},
     fitq2_rtx,
 };
 use crate::{
@@ -180,7 +180,8 @@ pub(super) fn on_cards(start: Start, test: impl FnOnce(&mut Rig<'_, '_>) -> Resu
 
 fn on_this_stack(start: Start, test: impl FnOnce(&mut Rig<'_, '_>) -> Result<()>) -> Result<()> {
     let Start { boundary, pull, whole, chained, rows, split, pass } = start;
-    let (_fixture_directory, fixture) = build_live_rows_fixture()?;
+    // In the folder of the test program: a library that a fatal error closed is unloaded only when the program ends.
+    let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
     for card in 0..2 { fixture.configure_memory(&library, card, 96 << 30)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "rtx-fixture")?;
