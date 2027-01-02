@@ -2,7 +2,7 @@ use cuteafd_loader_plan::plan::decode_lanes::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_plan::plan::{Family, PlanError};
+    use cuteafd_loader_plan::plan::PlanError;
 
     #[test]
     fn every_family_resolves_its_default_and_refuses_what_it_cannot_run() {

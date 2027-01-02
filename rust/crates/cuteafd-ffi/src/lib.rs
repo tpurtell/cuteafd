@@ -6982,7 +6982,6 @@ mod tests {
     use super::*;
     use std::env;
     use std::path::PathBuf;
-    use std::slice;
 
     /// #1527: 20 views that touch on both sides with equal device and flags, though 0..10 and
     /// 10..20 belong to different device allocations and different host buffers. Each stays its

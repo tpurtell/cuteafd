@@ -3004,7 +3004,7 @@ pub(super) mod tests {
     fn planner_equals_runtime_context_extent_at_256k_512k_and_1m() -> Result<()> {
         use clap::Parser;
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         let snapshot = tempfile::tempdir()?;
         testing::write_kimi_snapshot(snapshot.path(), true);
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
@@ -3107,7 +3107,7 @@ pub(super) mod tests {
     fn automatic_pool_serves_model_maximum_clamped_to_admission() -> Result<()> {
         use cuteafd_core::memory_policy::AGENTIC_FLOOR_TOKENS;
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         let snapshot = tempfile::tempdir()?;
         testing::write_kimi_snapshot(snapshot.path(), true);
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
@@ -3803,7 +3803,7 @@ pub(super) mod tests {
     #[test]
     fn k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation() -> Result<()> {
         use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::CONTEXT_MEASURED, families::kimi_k3::allocation::DsaScratch, families::kimi_k3::allocation::NativeScratch, serving_capacity::kimi_prewarm::KimiCoreFormat};
-        use cuteafd_loader_placement::{placement::inventory::loaded_code_allowance, placement::inventory::PRO_TOTAL_BYTES, placement::ArchContext, placement::ProgramSet};
+        use cuteafd_loader_placement::{placement::inventory::loaded_code_allowance, placement::inventory::PRO_TOTAL_BYTES, placement::ArchContext};
 
         let mut raw = cuteafd_loader_placement::plan::testing::kimi_k3_config();
         raw["model_type"] = serde_json::json!("kimi_k31");

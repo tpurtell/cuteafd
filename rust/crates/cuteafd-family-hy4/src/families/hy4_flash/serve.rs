@@ -2928,7 +2928,7 @@ mod tests {
 
     #[test]
     fn serve_wide_decode_128_refuses_narrow_manifest_including_bf16_and_fp8() -> anyhow::Result<()> {
-        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_core::MlaKvLayout;
         use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs_for_rows, families::hy4_flash::records::KvFormats};
         use cuteafd_loader_hy4::families::hy4_records::RecordScope;
 

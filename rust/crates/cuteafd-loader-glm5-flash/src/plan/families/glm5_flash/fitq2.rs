@@ -10,7 +10,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::{
         DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, MatrixBytes, RoutedLayerStaging,
         fitq2_layer_codes, fitq2_routed_programs, plan_dense_staging, plan_exact_staging,
-        plan_routed_staging, resident_accounting, slot_layer_tiers,
+        resident_accounting, slot_layer_tiers,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -2002,7 +2002,7 @@ pub fn generate_fixture_with_dense_codes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes};
+    use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes, plan_routed_staging};
     use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
 
     #[test]

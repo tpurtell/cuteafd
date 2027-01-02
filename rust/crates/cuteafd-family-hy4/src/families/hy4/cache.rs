@@ -17,7 +17,7 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader_hy4::{families::hy4::execution::CacheLayout, families::hy4::execution::INDEX_PAGE_BYTES};
+use cuteafd_loader_hy4::families::hy4::execution::CacheLayout;
 use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::{BmsStaging, MlaKvLayout};
 use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
@@ -844,6 +844,7 @@ mod tests {
     use crate::shared::prefix::CudaCopyEngine;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_hy4::families::hy4::execution::INDEX_PAGE_BYTES;
     use cuteafd_loader_hy4::{families::hy4::Hy4IndexerKind, families::hy4::IndexCacheSchedule};
 
     #[test]

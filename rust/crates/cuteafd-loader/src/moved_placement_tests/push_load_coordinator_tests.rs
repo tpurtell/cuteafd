@@ -3,7 +3,6 @@
 // EXL3 expert halves use the coordinator's legacy TP2 residency, not the
 // Sparks' balanced one.
 use tests::{land, real_pattern_headroom, snapshot};
-use super::*;
 
 #[test]
 fn real_exl3_coordinator_tp2_halves_match_mount_staging() {

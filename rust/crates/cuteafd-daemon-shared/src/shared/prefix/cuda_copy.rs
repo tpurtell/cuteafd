@@ -548,7 +548,6 @@ mod cuda_tests {
     use cuteafd_hostcache::config::Config;
     use cuteafd_hostcache::pool::Layout;
     use cuteafd_hostcache::snapshot::{DevicePageId, SnapshotMeta};
-    use cuteafd_hostcache::COMPRESSORS;
     use crate::shared::memory::device::{Allocation, Device};
 
     #[test]

@@ -27,7 +27,7 @@
 //! once from its owner through a copy engine with both GPUs' pools registered. Under `layers`,
 //! each logical page consists of disjoint owner-local layer records across both GPUs; tail
 //! copies and the host tier preserve all those segments without replicating any layer.
-use super::engine::{GlmEngine, GlmPlacement, INDEX_PAGE_BYTES, PAGE_ROWS, RECORD_BYTES};
+use super::engine::{GlmEngine, GlmPlacement, INDEX_PAGE_BYTES, PAGE_ROWS};
 use crate::shared::draft::window_marks::WindowMarks;
 use crate::shared::memory::{device::Device, DeviceAllocation, Tag};
 use crate::shared::prefix::{view, PrefixCopies, Reader};
@@ -756,6 +756,7 @@ pub fn resume_check(engine: &GlmEngine<'_>, tokens: &[u32],
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    use super::super::engine::RECORD_BYTES;
 
     #[test]
     #[ignore = "sealed ML4 native library, published checkpoint and five real Spark workers"]

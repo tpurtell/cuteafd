@@ -823,7 +823,7 @@ mod tests {
         use clap::Parser;
         use sha2::{Digest, Sha256};
         use std::sync::Arc;
-        use cuteafd_loader_placement::{plan::Checkpoint, placement::planner::PrefillShape};
+        use cuteafd_loader_placement::placement::planner::PrefillShape;
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::MINIMAX_M3)
             .map_err(|previous| anyhow::anyhow!("MiniMax native proof needs an isolated process, found {previous:?}"))?;
         let snapshot = std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?;

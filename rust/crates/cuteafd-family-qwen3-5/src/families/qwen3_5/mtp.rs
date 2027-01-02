@@ -1,6 +1,6 @@
 //! Checkpoint-native dense MTP math; target embedding, head and scratch stay shared.
 use super::*;
-use super::super::weights::{DenseFormat, DenseLayer, DenseWeightReader as _};
+use super::super::weights::{DenseFormat, DenseLayer};
 use cuteafd_engine::prefix::{DraftBinding, DraftPageAttachment, DraftPageId, DraftPagePool};
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_core::GqaRowKvLayout;

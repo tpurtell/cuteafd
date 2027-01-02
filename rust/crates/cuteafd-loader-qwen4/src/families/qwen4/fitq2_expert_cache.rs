@@ -1089,10 +1089,9 @@ mod tests {
     fn plan_qwen4_fitq2_expert_swap_boundary_off_static_on_warnings_and_refusals() -> Result<()> {
         use crate::families::qwen4::fitq2::{
             test_fixture::{
-                install_fitq2_program_bank, install_fitq2_slot_program_bank,
+                install_fitq2_slot_program_bank,
                 write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
-            QWEN4_FITQ2_3BPW_PAIR,
         };
         use cuteafd_core::{
             expert_cache::{

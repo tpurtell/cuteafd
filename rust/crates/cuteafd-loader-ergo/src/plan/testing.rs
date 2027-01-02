@@ -1,5 +1,5 @@
 //! Family-specific test fixtures for `cuteafd-loader-ergo`.
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs;
 use std::path::Path;
 pub use cuteafd_loader_plan::plan::testing::*;

@@ -7,7 +7,7 @@ use common::{apply, Model, Op};
 use cuteafd_hostcache::pool::testing::CHUNK;
 use cuteafd_hostcache::pool::{Class, Layout};
 use cuteafd_hostcache::snapshot::testing::{
-    id, meta, pages, resident_snapshots, snapshots, snapshots_ordered, snapshots_with_layout,
+    id, meta, pages, snapshots, snapshots_ordered, snapshots_with_layout,
 };
 use cuteafd_hostcache::snapshot::{DevicePageId, EvictionOrder};
 use cuteafd_hostcache::SnapshotKind;

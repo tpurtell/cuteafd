@@ -2351,7 +2351,7 @@ mod tests {
 
     #[test]
     fn serve_wide_decode_128_refuses_narrow_manifest_and_accepts_complete_m128() -> anyhow::Result<()> {
-        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_core::MlaKvLayout;
         use cuteafd_loader_hy4::families::hy4::records::record_programs;
         use cuteafd_loader_hy4::families::hy4_records::RecordScope;
 

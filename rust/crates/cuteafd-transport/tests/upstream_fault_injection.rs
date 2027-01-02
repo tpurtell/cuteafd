@@ -47,7 +47,6 @@
 // from product regression coverage (review MAJOR 4/6, 2026-09-15).
 
 use anyhow::{Context, Result};
-use cuteafd_core::{DType, ExpertBatch, ExpertBatchRoute, ExpertBatchRow, ExpertHostBatchSet, GraphBucket, LayerId, ModelFacts, PlacementPolicy, PlacementVersion, PositionId, RequestId, RowSourceKind, DS4_FLASH_ROUTED_EXPERTS};
 use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2Response, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertProtocolV2Status, ExpertV2Dtype, ExpertV2SourceKind, TcpProtocolV2PersistentClient, TcpTransportConfig, EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN};
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;

@@ -507,7 +507,6 @@ mod tests {
 
     #[test]
     fn joint_spark_owners_match_startup_assignments_for_mc_and_nvfp4() -> Result<()> {
-        use anyhow::Context;
         for kind in ["mc", "nvfp4"] {
             let dir = tempfile::tempdir()?;
             if kind == "mc" {

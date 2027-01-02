@@ -5657,7 +5657,7 @@ mod admission_tests {
     fn engram_warm_planner_and_daemon_admission_parity_on_1xrtx_4xspark() -> Result<()> {
         use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
         use cuteafd_loader_placement::placement::OnboardSetting;
-        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
 
         let dir = tempfile::tempdir()?;
         cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
@@ -6768,7 +6768,7 @@ mod admission_tests {
         use cuteafd_core::remote_arena::EngramPlacementMode;
         use cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET;
         use cuteafd_loader_plan::plan::layout::LayoutOptions;
-        use cuteafd_loader_plan::{plan::ExpertPlacement, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};

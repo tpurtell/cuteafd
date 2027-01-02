@@ -576,7 +576,6 @@ mod tests {
     #[test]
     fn planner_equals_daemon_owned_head_split_and_context_host_layout() -> Result<()> {
         use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, serving_capacity::CacheOptions, serving_capacity::KvPlacement};
-        use cuteafd_loader_plan::plan::family;
         let checkpoint = Checkpoint { view: None, snapshot: Default::default(),
             config: cuteafd_loader_placement::plan::testing::kimi_k3_config(), quantize_config: None,
             weight_map: cuteafd_loader_placement::plan::testing::kimi_k3_tensors(false).into_iter()

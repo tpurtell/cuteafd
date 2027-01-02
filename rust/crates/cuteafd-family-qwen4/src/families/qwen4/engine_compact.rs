@@ -977,7 +977,7 @@ mod tests {
             native_attention::validate_package_geometry,
         };
         use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::SlotScratch, families::qwen4::core_admission::SplitCore, families::qwen4::Qwen4Config};
-        use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
+        use cuteafd_loader_placement::plan::fitq_prefill::CorePrecision;
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::ProjectionScratchLayout};
         use cuteafd_loader_placement::{plan::testing::qwen4_moe_compact_programs, plan::testing::qwen4_moe_fp8_programs};

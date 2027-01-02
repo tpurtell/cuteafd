@@ -1842,7 +1842,7 @@ mod tests {
     fn actual_split_transport_cpu_model_orders_partials_routed_sum_and_fault_abort() -> Result<()> {
         use super::super::{owners::{self, LoadedRank, Owners}, weights::TargetWeights, cache::RequestStreams};
         use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::WirePrecision, placement::families::minimax_m3 as canonical, families::minimax_m3::weight_layout::SplitFfnWeights};
-        use cuteafd_loader_placement::{placement::planner::Context as ModelContext, placement::planner::Operation};
+        use cuteafd_loader_placement::placement::planner::Operation;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;

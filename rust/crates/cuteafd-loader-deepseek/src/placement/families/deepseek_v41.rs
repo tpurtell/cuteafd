@@ -1149,11 +1149,9 @@ mod tests {
     fn v41_exact_2m_alignment_recovers_block_slack_and_pool_tokens() -> anyhow::Result<()> {
         use cuteafd_core::aligned_device::{is_exact_2m_multiple_u64, DEVICE_ALIGN_64K_PAD_U64};
         use cuteafd_loader_placement::{
-            formats::trellis_core::{CoreProjection, CoreSplit},
             placement::planner::independent_backing_slack,
             serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout},
         };
-        use std::collections::BTreeMap;
 
         const MIB: u64 = 1 << 20;
         // Build a minimal valid V41_FP8_AOT manifest covering every V4.1 dense geometry.

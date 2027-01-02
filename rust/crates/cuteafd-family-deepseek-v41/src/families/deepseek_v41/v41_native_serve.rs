@@ -1666,7 +1666,6 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
 
 #[cfg(test)]
 mod expert_usage_policy_tests {
-    use super::*;
     use clap::Parser;
 
     #[test]
@@ -1719,7 +1718,6 @@ mod admitted_prefill_tests {
 
 #[cfg(test)]
 mod spark_lane_tests {
-    use super::*;
 
     /// The Spark admits the two decode lanes' endpoints as decode executions
     /// and the prefill link (endpoint 2) only for prefill rows, at every k.

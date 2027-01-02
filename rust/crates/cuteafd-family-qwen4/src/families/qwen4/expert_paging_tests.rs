@@ -71,11 +71,10 @@ use cuteafd_loader_qwen4::{
         fitq2::{
             expert_swap_unqualified_warning,
             test_fixture::{
-                install_fitq2_program_bank, install_fitq2_slot_program_bank,
+                install_fitq2_slot_program_bank,
                 write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
             Fitq2LiveRtxSample, Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable,
-            QWEN4_FITQ2_3BPW_PAIR,
         },
         Qwen4Config,
     },

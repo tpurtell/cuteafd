@@ -73,7 +73,6 @@ mod tests {
     #[test]
     fn the_shared_mla_draft_layout_admits_the_mtp_dspark_kind() -> Result<()> {
         use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
-        use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
         let target = crate::families::mistral_large4::Ml4Config::from_hf(&super::super::config::tests::official())?;
         let dspark = Ml4DsparkConfig::from_params(&official_params(), target.layers)?;
         let cfg = ml4_dflash(&dspark, &target)?;

@@ -1,6 +1,5 @@
 //! Family-specific test fixtures for `cuteafd-loader-deepseek`.
-use serde_json::{json, Value};
-use std::fs;
+use serde_json::json;
 use std::path::Path;
 pub use cuteafd_loader_plan::plan::testing::*;
 

@@ -47,9 +47,7 @@ mod tests {
     use super::*;
     use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::*;
     use cuteafd_loader_placement::families::deepseek_v41::v41_config::OfficialV41Config;
-    use cuteafd_loader_ergo::plan::families::ergo::read_ergo_spark_catalog_view;
     use cuteafd_loader_kimi_k3::plan::families::kimi::kimi_catalog_config;
-    use cuteafd_loader_qwen4::plan::families::qwen::read_qwen4_mtp_expert_catalog;
     use anyhow::ensure;
     use cuteafd_core::DType;
     use std::collections::BTreeMap;
@@ -435,14 +433,6 @@ mod tests {
 
 #[cfg(test)]
 mod expert_staging_tests {
-    use super::tests::official_config;
-    use super::*;
-    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::*;
-    use cuteafd_loader_ergo::plan::families::ergo::read_ergo_spark_catalog_view;
-    use cuteafd_loader_kimi_k3::plan::families::kimi::kimi_catalog_config;
-    use cuteafd_loader_qwen4::plan::families::qwen::read_qwen4_mtp_expert_catalog;
-    use cuteafd_loader_placement::V41ExpertSelection;
-    use std::os::unix::fs::FileExt;
 
 
 }

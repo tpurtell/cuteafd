@@ -124,7 +124,6 @@ pub(super) fn require_table(programs: &Programs<'_>, path: &Path, formats: KvFor
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use cuteafd_core::PhysicalKvLayout;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use serde_json::{json, Value};
 
