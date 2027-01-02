@@ -161,10 +161,14 @@ The gate stops with missing-tool or unusable-tool before any test, because tests
 are skipped without some of them. /usr/bin, /bin, /usr/sbin and /sbin are added
 after the caller's folders. On PATH, script tests find only a guard for that
 peerswarm, in a private folder, and they get no PEERSWARM_* setting. The guard
-allows --version, and `resource` exec, hold, status and pick with a
-PEERSWARM_STATE_DIR under the gate's TMPDIR. It refuses everything else, and
---container (it stops containers), before peerswarm starts. A checkout with its own
-peerswarm build still finds that first; conftest.py's private state folder covers it.
+allows --version, and `resource` exec, hold, drop, status, pick and pool-mode with a
+PEERSWARM_STATE_DIR under the gate's TMPDIR. exec, hold and drop also need a stand-in
+docker, and ssh if there is one, from that TMPDIR first on PATH (conftest.py has them),
+because giving up a card's lock can stop the container that uses the card. hold and drop
+get only the folders of PATH inside that TMPDIR. The guard refuses
+everything else, and --container except for drop, before peerswarm starts. A checkout
+with its own peerswarm build still finds that first; conftest.py's private state
+folder and stand-ins cover it.
 
 What each listed setting accepts. An unset setting uses its default, and an empty
 one keeps its usual meaning. A bad value stops the gate with exit 78 and

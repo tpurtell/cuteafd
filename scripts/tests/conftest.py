@@ -300,6 +300,20 @@ def hermetic_launcher_host(tmp_path_factory):
         'exit 99\n'
     )
     agent_sudo.chmod(0o755)
+    # What peerswarm runs when a ticket is stopped or runs too long, also with a private state
+    # folder: it looks for the ticket's containers and for work on its cards, and stops what it
+    # finds (#1802). Here it
+    # finds two idle cards and no container. cpu-gate's peerswarm guard needs docker and ssh.
+    for name, answers in {
+        "docker": '"--host unix:///var/run/docker.sock ps "*) exit 0 ;;',
+        "ssh": "",
+        "nvidia-smi": '"--query-gpu=index,uuid "*) printf "0, GPU-test-0\\n1, GPU-test-1\\n"; exit 0 ;;\n'
+                      '"--query-compute-apps=gpu_uuid,pid,used_gpu_memory "*) exit 0 ;;',
+    }.items():
+        tool = tools / name
+        tool.write_text(f'#!/bin/sh\ncase "$*" in\n{answers}\nesac\n'
+                        f'echo "conftest: refusing real {name} invocation: $*" >&2\nexit 99\n')
+        tool.chmod(0o755)
     patch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     # These stubs stay on PATH until the session ends, so also for tests of other
     # directories that run after the script tests, where no_shell_startup_files does not

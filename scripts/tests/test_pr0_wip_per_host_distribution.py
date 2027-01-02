@@ -42,13 +42,13 @@ def _make_isolated_workspace(tmp_path: Path) -> tuple[Path, Path, dict[str, str]
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir(parents=True, exist_ok=True)
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\nif [[ "${1:-}" == inspect ]]; then echo "false"; fi\nexit 0\n',
+        '#!/bin/bash\nif [[ "${1:-}" == inspect ]]; then echo "false"; fi\nexit 0\n',
         encoding="utf-8",
     )
     (stub_bin / "docker").chmod(0o755)
     env = {
         **minimal_env(),
-        "PATH": f"{stub_bin}:/usr/bin:/bin",
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "PEERSWARM_BIN": binary,
         "PEERSWARM_ROOT": str(ws_root),
         "PEERSWARM_STATE_DIR": str(ps_state),
