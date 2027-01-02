@@ -579,7 +579,7 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     assert start('--version') == (0, True)
     for state in (private / 'state', private / 'new/state'):
         for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
-                        ('resource', 'pool-mode', 'enable'), ('resource', 'drop', '1', '--locks', 'x'),
+                        ('resource', 'pool-mode', 'enable'),
                         ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
             assert start(*command, state=state) == (0, True), 'an allowed command was refused'
     for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
@@ -590,7 +590,8 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
         assert start('resource', 'drop', '1', '--locks', 'x', state=state) == refused, \
             'drop started without private state'
     for command in ((), ('job', 'run'), ('--root', str(live), 'mail', 'send'), ('resource', 'reap'), ('resource',),
-                    ('--json', 'gc'), ('--version', 'job'), ('--root',)):
+                    ('--json', 'gc'), ('--version', 'job'), ('--root',),
+                    ('resource', 'drop', '1', '--locks', 'x')):
         assert start(*command, state=private / 'state') == refused, 'another command was started'
     for option in (('--container', 'c'), ('--container=c',)):
         assert start('resource', 'hold', '--locks', 'x', *option, state=private / 'state') == refused, \
@@ -600,9 +601,9 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     assert _snapshot(live) == before, 'the fake live root changed'
 
 
-def test_the_peerswarm_guard_confines_resource_drop_container(tmp_path):
-    """`resource drop --container` is allowed only when docker resolves strictly inside PRIVATE
-    (never host/outside docker) and ssh (if on PATH) does as well; exec/hold --container stay refused."""
+def test_the_peerswarm_guard_confines_resource_drop(tmp_path):
+    """`resource drop` (with or without `--container`) is allowed only when docker resolves strictly
+    inside PRIVATE (never host/outside docker) and ssh (if on PATH) does as well; exec/hold --container stay refused."""
     private, live, outside = tmp_path / 'private', tmp_path / 'live', tmp_path / 'outside'
     sibling = tmp_path / 'private-other'
     for folder in (private / 'state', private / 'stub-bin', private / 'only-docker', private / 'bad-bin',
@@ -637,7 +638,7 @@ def test_the_peerswarm_guard_confines_resource_drop_container(tmp_path):
         done = subprocess.run([str(guard), *args], env=env, cwd=live, capture_output=True)
         return done.returncode, bool((tmp_path / 'started').read_text())
 
-    for option in (('--container', 'foo'), ('--container=foo',)):
+    for option in ((), ('--container', 'foo'), ('--container=foo',)):
         drop_cmd = ('--root', str(live), 'resource', 'drop', '1', '--locks', 'moa', *option, '--json')
         # Unconfined docker (unset PATH, host PATH, outside/sibling dir, empty PATH/dir, escaping symlink, non-exec) -> refused.
         for bad_path in (
@@ -651,7 +652,7 @@ def test_the_peerswarm_guard_confines_resource_drop_container(tmp_path):
             f"{private / 'nonexec'}:{outside}",
         ):
             assert start(*drop_cmd, path=bad_path) == refused, f'unconfined docker allowed on PATH={bad_path!r}'
-        # Private docker with unconfined ssh on PATH -> refused (remote drop --container runs ssh!).
+        # Private docker with unconfined ssh on PATH -> refused (remote drop runs ssh!).
         for bad_ssh_path in (
             f"{private / 'only-docker'}:{outside}",
             f"{private / 'only-docker'}:{sibling}",
@@ -664,15 +665,16 @@ def test_the_peerswarm_guard_confines_resource_drop_container(tmp_path):
             str(private / 'stub-bin'),
             f"{private / 'stub-bin'}:{outside}:{os.environ['PATH']}",
         ):
-            assert start(*drop_cmd, path=good_path) == (0, True), f'confined drop --container refused on PATH={good_path!r}'
+            assert start(*drop_cmd, path=good_path) == (0, True), f'confined drop refused on PATH={good_path!r}'
         # Even with confined stubs, missing/unsafe PEERSWARM_STATE_DIR is refused.
         for bad_state in (None, '', outside, private / 'link'):
             assert start(*drop_cmd, path=str(private / 'stub-bin'), state=bad_state) == refused
         # exec and hold --container remain refused even when both docker and ssh are private stubs.
-        assert start('resource', 'exec', '--locks', 'x', *option, '--', 'true',
-                     path=str(private / 'stub-bin')) == refused
-        assert start('resource', 'hold', '--locks', 'x', *option,
-                     path=str(private / 'stub-bin')) == refused
+        if option:
+            assert start('resource', 'exec', '--locks', 'x', *option, '--', 'true',
+                         path=str(private / 'stub-bin')) == refused
+            assert start('resource', 'hold', '--locks', 'x', *option,
+                         path=str(private / 'stub-bin')) == refused
 
     # Trailing `-- --container` on drop is still checked and refused when docker is unconfined.
     assert start('resource', 'drop', '1', '--locks', 'moa', '--', '--container', 'foo',

@@ -250,9 +250,12 @@ def keep_only(python, env, command, identity=None):
 # one, still comes first in peerswarm_bin()). Everything but --version needs a private
 # PEERSWARM_STATE_DIR: without one, peerswarm would find the live state from its root or
 # the current folder. Nothing has set one while pytest collects tests. --container would
-# run `docker stop` (or `ssh <host> docker stop`) whatever the state folder is, so it is
-# refused everywhere except `resource drop` when `docker` resolves to a private owned stub
-# under PRIVATE and `ssh` (if on PATH) does as well.
+# run `docker stop` (or `ssh <host> docker stop`) whatever the state folder is, and
+# `resource drop` runs fail-closed host teardown (`docker` / `ssh`) even without
+# `--container`, so `resource drop` always requires `docker` to resolve to a private owned
+# stub under PRIVATE and `ssh` (if on PATH) to do so as well; `--container` stays refused
+# everywhere else. `is_private_executable` checks PATH lookup at exec time as a guard
+# against test mistakes, not against a hostile test.
 PEERSWARM_REFUSED_EXIT = 97
 _PEERSWARM_GUARD = """#!{python} -I
 import os, shutil, stat, sys
@@ -288,15 +291,15 @@ if options[at:at + 1] != ['resource'] or subcommand not in (
 ):
     refuse('command')
 checked = options if subcommand == ['exec'] else args
-if any(option.startswith('--container') for option in checked):
-    if subcommand != ['drop']:
-        refuse('--container')
+if any(option.startswith('--container') for option in checked) and subcommand != ['drop']:
+    refuse('--container')
+if subcommand == ['drop']:
     docker = shutil.which('docker')
     if not docker or not is_private_executable(docker):
-        refuse('--container (unconfined docker)')
+        refuse('drop (unconfined docker)')
     ssh = shutil.which('ssh')
     if ssh and not is_private_executable(ssh):
-        refuse('--container (unconfined ssh)')
+        refuse('drop (unconfined ssh)')
 state = os.environ.get('PEERSWARM_STATE_DIR', '')
 real = os.path.realpath(state)
 if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):
