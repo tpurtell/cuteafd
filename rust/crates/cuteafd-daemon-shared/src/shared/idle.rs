@@ -35,6 +35,7 @@ impl IdleArms<'_> {
         for half in [Boundary::Idle, Boundary::Order] {
             let ends = receive.is_closed() || self.stop.is_some_and(|(flag, _)| flag.load(Ordering::Acquire));
             if ends || !receive.is_empty() { break; }
+            // What the later half says holds for landings and orders together, and replaces what the earlier one said.
             self.experts = at(half)?;
         }
         Ok(())

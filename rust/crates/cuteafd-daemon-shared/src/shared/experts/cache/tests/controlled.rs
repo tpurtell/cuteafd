@@ -187,7 +187,7 @@ impl<'a> Rig<'a> {
 }
 
 /// A failed test must not leave the cards waiting.
-struct LetGo<'a>(&'a Fixture, &'a NativeLibrary);
+pub(super) struct LetGo<'a>(pub(super) &'a Fixture, pub(super) &'a NativeLibrary);
 
 impl Drop for LetGo<'_> {
     fn drop(&mut self) { for card in 0..2 { let _ = self.0.hold_device_events(self.1, card, false); } }
@@ -697,10 +697,11 @@ mod goal_moves {
 
 /// A server without a request, until nothing wakes it any more.
 fn rest(rig: &mut Rig<'_>) -> Result<()> {
-    loop {
+    for _ in 0..20 {
         rig.idle()?;
         if !rung(rig) { return Ok(()); }
     }
+    anyhow::bail!("the ring keeps the server awake: {:?}", rig.control.status())
 }
 
 /// Whether somebody has rung since the last look.
