@@ -147,6 +147,7 @@ fn decode_head_must_fit_the_prefill_workspace() {
 
 #[test]
 fn public_plan_prices_the_resolved_width_and_keeps_the_shipping_cap() -> Result<()> {
+    use cuteafd_loader_placement::placement::planner::serving::{CUBLAS_HANDLE_OWNER, SM120_BLAS_HANDLE_BYTES};
     use cuteafd_loader_plan::plan::{
         layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
     };
@@ -176,7 +177,10 @@ fn public_plan_prices_the_resolved_width_and_keeps_the_shipping_cap() -> Result<
                 ..Default::default()
             })
         };
-        let default = plan(None, 64)?.phase_ledger.unwrap().phases;
+        let target = plan(None, 64)?;
+        assert!(target.memory_layout.unwrap().devices.iter().flat_map(|dev| &dev.items)
+            .all(|item| !item.group.starts_with(CUBLAS_HANDLE_OWNER)));
+        let default = target.phase_ledger.unwrap().phases;
         for heads in [4, 33, 64] {
             let exact = plan(Some(heads), heads as usize)?.phase_ledger.unwrap();
             assert_eq!(exact.phases == default, heads == 64);
@@ -257,6 +261,10 @@ fn public_plan_prices_the_resolved_width_and_keeps_the_shipping_cap() -> Result<
     for concurrency in [8, 16, 64] {
         let wide = draft_plan(Some(128), 128, concurrency)?;
         assert_eq!(wide.decode_rows, 128);
+        let handles = wide.memory_layout.as_ref().unwrap().devices.iter().flat_map(|dev| &dev.items)
+            .filter(|item| item.group.starts_with(CUBLAS_HANDLE_OWNER))
+            .map(|item| item.bytes).collect::<Vec<_>>();
+        assert_eq!(handles, [SM120_BLAS_HANDLE_BYTES]);
         assert!(wide.phase_ledger.is_some());
         if concurrency == 16 {
             assert_ne!(wide.phase_ledger.unwrap().phases, default_draft);
