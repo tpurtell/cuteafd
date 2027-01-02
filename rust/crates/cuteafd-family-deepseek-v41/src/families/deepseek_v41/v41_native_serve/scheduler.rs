@@ -8,7 +8,7 @@ use expert_round::ExpertRound;
 pub(super) mod map_lossless;
 mod admission;
 mod queue;
-use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_prefill};
+use crate::shared::qwen::scheduler::{slot_admission, slot_decode::{self, Wake}, slot_prefill};
 #[cfg(test)]
 pub(super) mod round_failure;
 #[cfg(not(test))]
@@ -104,6 +104,17 @@ pub(super) struct Active<'a> {
     /// Loop abort: the per-request guard, built at admission from the live knobs.
     loop_abort: LoopAbort,
 }
+impl slot_decode::CommittedMember for Active<'_> {
+    type Chunks = [Option<InferenceChunk>; 3];
+    fn request(&self) -> &NativeRequest { &self.job }
+    fn generated(&self) -> usize { self.generated }
+    fn advance(&mut self, token: u32) -> Result<Self::Chunks> { self.emit_one(token) }
+    fn finish_error(&mut self, failed: bool) {
+        self.failed = failed;
+        self.finished = true;
+    }
+}
+
 impl Active<'_> {
     fn id(&self) -> u64 { self.ticket.id() }
     fn lane(&self) -> usize { self.ticket.lane() }
@@ -2868,22 +2879,8 @@ fn single_lane_round<'w, 'a, C: ProposeChain<'a>>(lib: &'a NativeLibrary, runtim
         let (raw_all_masks_none, raw_forced) = sampling_round
             .map(|(_, masks, forced)| (masks, forced)).unwrap_or((&cpu_masks, &cpu_forced));
         let live = console::live();
-        // A loop abort can cut a round's emission short: count only what was
-        // actually emitted, not the accepted-but-unemitted tail.
-        let before: Vec<usize> = members.iter()
-            .map(|&slot| active[slot].as_ref().map_or(0, |r| r.generated)).collect();
-        for (&slot, tokens) in members.iter().zip(&emissions) {
-            let request = active[slot].as_mut().unwrap();
-            if let Err(error) = request.emit(tokens) {
-                request.failed = !request.job.events.is_closed();
-                let _ = request.job.events.send(Err(format!("{error:#}").into()));
-                request.finished = true;
-            }
-        }
         let mut emissions = emissions;
-        for (tokens, (&slot, &before)) in emissions.iter_mut().zip(members.iter().zip(&before)) {
-            tokens.truncate(active[slot].as_ref().map_or(0, |r| r.generated).saturating_sub(before));
-        }
+        slot_decode::emit_committed(&std::cell::RefCell::new(&mut *active), members, &mut emissions);
         let tally = console::Tally::new(proposal, &inputs, &accepted_inputs, &emissions, live);
         tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref())));
         let layer_us = pass.captured_layer_us();
@@ -5039,6 +5036,30 @@ mod loop_abort_tests {
 
     fn disabled() -> crate::shared::loop_abort::LoopAbortConfig {
         crate::shared::loop_abort::LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 }
+    }
+
+    #[test]
+    fn committed_emission_isolates_disconnect_and_trims_only_the_finished_tail() {
+        let dir = byte_tokenizer();
+        let (mut stop, mut output) = active(&dir, 3, disabled());
+        stop.emit(&[65]).unwrap();
+        let (closed, gone) = active(&dir, 8, disabled());
+        drop(gone);
+        let (live, _stream) = active(&dir, 8, disabled());
+        let mut slots = [Some(live), None, Some(closed), Some(stop)];
+        let mut emissions = [vec![66, 67, 68], vec![69], vec![70, 71]];
+        slot_decode::emit_committed(&std::cell::RefCell::new(&mut slots[..]), &[3, 2, 0], &mut emissions);
+        assert_eq!(emissions, [vec![66, 67], vec![], vec![70, 71]]);
+        let stopped = slots[3].as_ref().unwrap();
+        assert_eq!(stopped.tokens, [65, 66, 67]);
+        assert!(stopped.finished && !stopped.failed);
+        assert_eq!(std::iter::from_fn(|| output.try_recv().ok())
+            .filter(|event| matches!(event, Ok(InferenceChunk::Finish { .. }))).count(), 1);
+        let disconnected = slots[2].as_ref().unwrap();
+        assert!(disconnected.finished && !disconnected.failed && disconnected.tokens.is_empty());
+        let continuing = slots[0].as_ref().unwrap();
+        assert!(!continuing.finished && !continuing.failed);
+        assert_eq!(continuing.tokens, [70, 71]);
     }
 
     #[test]
