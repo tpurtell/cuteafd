@@ -306,12 +306,13 @@ impl<D: RemoteArenaResponderDriver> Drop for ArmedGeneration<'_, '_, D> {
         if library.is_quarantined_after_failed_drain() {
             // Retain the streams, programs and packed weights as well as the
             // module's device buffers. Retain the CUDA event and THP pin too.
-            self.rank.slots.finish(false);
+            self.rank.slots.quarantine();
             std::mem::forget(pin);
             std::mem::forget(std::mem::take(&mut self.owners));
             return;
         }
-        self.rank.slots.finish(true);
+        // An undelivered grant may still have an active remote writer.
+        self.rank.slots.finish(true, pin.retired_after_drain());
         // SAFETY: every copy and compute stream that can use this credit has
         // drained and the exclusive generation cannot queue any further work.
         unsafe { pin.close() };
@@ -1527,14 +1528,16 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             experts.verify_pool_selection(&config, &valid, 12)?,
         ])
     };
-    returns::delivery::check(pair()?, &view, &fixture, &library, false)?;
+    use returns::delivery::{check, Case};
+    check(pair()?, &view, &fixture, &library, Case::LostGrant)?;
+    check(pair()?, &view, &fixture, &library, Case::Delivered)?;
     let fault = pair()?;
     for sealed in [valid, push] {
         assert!(experts.admit_selection(&mut config, &sealed).is_err());
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }
     experts.admit_selection(&mut config, &selection)?;
-    returns::delivery::check(fault, &view, &fixture, &library, true)?;
+    check(fault, &view, &fixture, &library, Case::FailedDrain)?;
     println!("{SUCCESS}");
     Ok(())
 }
