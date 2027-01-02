@@ -302,9 +302,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }).transpose()?;
     let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(shape.context_tokens,
             (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, 512);
-    let geometry = crate::serving_capacity::deepseek_v41_cache_geometry(&checkpoint.config, ranks)?;
-    facts.memory = geometry.ranks.iter().zip(&options.rtx_bytes).map(|(rank, &available_bytes)|
-        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+    let pool_memory = crate::serving_capacity::deepseek_v41_pool_memory(&checkpoint.config, &options.rtx_bytes, dual_attention)?;
+    facts.memory = pool_memory.clone();
     facts.target = options.target_pool_tokens;
     facts.encoding_limit = Some((131_072u64.saturating_sub(shape.concurrency + 2 * turns)) * 512);
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
@@ -350,8 +349,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
                 lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
         }
-        reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
-            options.decode_graph_buckets)?);
+        let (owner, warning) = admission::graph_allowance_for_layout(ranks, gpu, lanes, options.decode_rows,
+            options.decode_graphs, options.decode_graph_buckets, dual_attention)?;
+        reserves.push(owner);
+        if let Some(warning) = warning {
+            notes.push(warning.format());
+            report.unqualified_work_warnings.push(warning);
+        }
     }
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
@@ -791,17 +795,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                         Some(locked_pool_tokens),
                         512,
                     );
-                    locked_facts.memory = geometry
-                        .ranks
-                        .iter()
-                        .zip(&options.rtx_bytes)
-                        .map(|(rank, &available_bytes)| {
-                            cuteafd_loader_placement::placement::PoolMemory {
-                                available_bytes,
-                                bytes_per_unit: rank.persistent_unit_bytes,
-                            }
-                        })
-                        .collect();
+                    locked_facts.memory = pool_memory.clone();
                     locked_facts.target = Some(locked_pool_tokens);
                     locked_facts.encoding_limit =
                         Some((131_072u64.saturating_sub(shape.concurrency + 2 * turns)) * 512);

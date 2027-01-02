@@ -2328,8 +2328,8 @@ v41_require_heads() {
 # Check the image's placement support before stopping the old workers.
 # The final deployment still uses fresh Spark memory samples after teardown.
 if ((restart && !dry_run)) && [[ "$TP2_ATTENTION" == on ]]; then
-  v41_cold_plan="$(v41_deployment_plan)"
-  release_validate_deployment "$v41_cold_plan" deepseek_v41 ||
+  v41_cold_plan="$(v41_deployment_plan)" &&
+    (release_validate_deployment "$v41_cold_plan" deepseek_v41) ||
     release_die "DeepSeek V4.1 heads preflight failed; nothing was stopped"
   v41_require_heads "$v41_cold_plan"
 fi

@@ -1502,9 +1502,8 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
         Some((groups - tails) * 512)
     } else { args.pool_tokens };
     let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(serving_context, requested, 512);
-    let geometry = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_geometry(&config, ranks)?;
-    facts.memory = geometry.ranks.iter().zip(&totals).map(|(rank, &available_bytes)|
-        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+    let pool_memory = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_pool_memory(&config, &totals, args.tp2_attention)?;
+    facts.memory = pool_memory.clone();
     facts.encoding_limit = Some(131_072u64.saturating_sub(tails) * 512);
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     // An explicit pool below the pinned context is the first typed refusal;
@@ -2144,17 +2143,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
                         Some(locked_pool_tokens),
                         512,
                     );
-                    locked_facts.memory = geometry
-                        .ranks
-                        .iter()
-                        .zip(&totals)
-                        .map(|(rank, &available_bytes)| {
-                            cuteafd_loader_placement::placement::PoolMemory {
-                                available_bytes,
-                                bytes_per_unit: rank.persistent_unit_bytes,
-                            }
-                        })
-                        .collect();
+                    locked_facts.memory = pool_memory.clone();
                     locked_facts.target = Some(locked_pool_tokens);
                     locked_facts.encoding_limit = Some(131_072u64.saturating_sub(tails) * 512);
                     let locked_pool = cuteafd_loader_placement::placement::prepare_pool(locked_facts)?;
@@ -6938,6 +6927,22 @@ mod admission_tests {
     /// live daemon startup admission.
     #[test]
     fn v41_max_card_defaults_2x6_engram_auto_parity() -> Result<()> {
+        check_max_card_parity(false, 2, crate::shared::decode_graph::DecodeGraphBuckets::Auto)
+    }
+
+    #[test]
+    fn tp2_heads_plan_and_serve_match_both_graph_modes_and_lanes() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        for lanes in [1, 2] {
+            for buckets in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
+                check_max_card_parity(true, lanes, buckets)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_max_card_parity(dual: bool, decode_lanes: u8,
+        buckets: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<()> {
         use cuteafd_core::remote_arena::{
             EngramPlacementMode, HostCachePlacementMode, ResolvedEngramPlacement,
         };
@@ -6956,12 +6961,11 @@ mod admission_tests {
         let fp8_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
             manifest.parent().unwrap().join("V41_FP8_AOT.json"),
         )?)?;
-        let programs = families::deepseek_v41::owners::NativePrograms::new(&fp8_manifest, 188)?;
+        let programs = families::deepseek_v41::owners::NativePrograms::new(&fp8_manifest, 188)?.with_dual_attention(dual);
 
         let host_128g = (128u64 << 30, 120u64 << 30);
         let prefill_rows = 2048u32;
         let prefill_waves = 2u8;
-        let decode_lanes = 2u8;
         let decode_rows = 64u32;
         let concurrency = 16u32;
         let prefix_entries = 20usize;
@@ -7022,14 +7026,18 @@ mod admission_tests {
             Default::default(), Default::default())?;
         let arch_ctx =
             cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let gpu_reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
-        let preweight_used = [arch_ctx + families::deepseek_v41::admission::MODULE_BYTES + gpu_reserve; 2];
+        // Only resident code and context are sampled. Both live_budgets and
+        // production_budgets add the policy reserve separately as headroom.
+        let preweight_used = [arch_ctx + families::deepseek_v41::admission::MODULE_BYTES; 2];
         let memory: Vec<(usize, usize)> = preweight_used
             .iter()
             .map(|&used| (rtx_total - usize::try_from(used).unwrap(), rtx_total))
             .collect();
 
         let plan_opts = PlanOptions {
+            attention_placement: dual.then_some(AttentionPlacement::Heads),
+            decode_lanes: Some(decode_lanes),
+            decode_rows: Some(decode_rows),
             vision: MediaMode::Spark(Some(0)),
             audio: MediaMode::Off,
             placement: ExpertPlacement::from_spark_ranks(6),
@@ -7048,6 +7056,7 @@ mod admission_tests {
                 prefill_lanes: u64::from(prefill_waves),
                 decode_lanes,
                 decode_rows,
+                decode_graph_buckets: buckets.into(),
                 context_tokens: 262_144,
                 concurrency: u64::from(concurrency),
                 mimo_prefix_entries: prefix_entries as u64,
@@ -7063,6 +7072,8 @@ mod admission_tests {
         let mut daemon_args = args(dir.path());
         daemon_args.peers = spark_peers;
         daemon_args.rtx_gpus = 2;
+        daemon_args.tp2_attention = dual;
+        daemon_args.decode_graph_buckets = buckets;
         daemon_args.dspark = false;
         daemon_args.prefill_batch_tokens = prefill_rows;
         daemon_args.prefill_waves = prefill_waves;
@@ -7099,6 +7110,47 @@ mod admission_tests {
 
         assert_eq!(plan_report.onboard_layers, Some(daemon.placement.onboard_layers));
         assert!((1..40).contains(&daemon.placement.onboard_layers));
+        if dual {
+            use cuteafd_loader_placement::placement::graph_reserve;
+            let plan = plan_report.memory_layout.as_ref().unwrap();
+            assert_eq!(plan_report.attention_placement, AttentionPlacement::Heads);
+            assert_eq!(plan_report.phase_ledger.as_ref().unwrap().pool_policy, daemon.solved.pool_policy);
+            let bucketed = graph_reserve::v41_buckets(buckets.into(), true, decode_rows).map_err(anyhow::Error::msg)?;
+            for rank in 0..2 {
+                let mut measured = graph_reserve::v41_working_set(2, rank, decode_lanes, decode_rows, bucketed).unwrap();
+                measured.w1 += u64::from(decode_lanes) * ((134 + 128) << 20);
+                let expected = graph_reserve::current_working_set(rank, measured)?;
+                let planned = &plan.devices[rank].items;
+                let live = &daemon.placement.items[rank];
+                for items in [planned, live] {
+                    let graphs: Vec<_> = items.iter().filter(|i| i.group.starts_with("graph reserve"))
+                        .map(|i| i.bytes).collect();
+                    assert_eq!(graphs, [expected.bytes]);
+                }
+                // The solver combines target and expert arenas under one
+                // physical group. Setup headroom is a post-ready reserve.
+                let fixed = |items: &[cuteafd_core::memory_layout::Item]| {
+                    let mut owners = std::collections::BTreeMap::new();
+                    for item in items {
+                        if item.group == "weight arena" || target_owners.fixed.iter().any(|d|
+                            usize::from(d.gpu) == rank && d.category == item.category && d.group == item.group)
+                        {
+                            *owners.entry((item.category, item.group.clone())).or_insert(0u64) += item.bytes;
+                        }
+                    }
+                    owners
+                };
+                let planned_owners = fixed(planned);
+                assert_eq!(planned_owners, fixed(live), "rank {rank}, {decode_lanes} lanes, {buckets:?}");
+                assert!(planned_owners.keys().any(|(_, group)| group == "weight arena"));
+                assert_eq!(planned_owners.keys().filter(|(_, group)| group.ends_with(" dual attention")).count(),
+                    usize::from(decode_lanes) + 1);
+                assert_eq!(plan_report.unqualified_work_warnings.iter().any(|w| w.area == "graph_reserve"
+                    && w.cell.starts_with(&format!("dual GPU {rank},"))), decode_lanes == 2);
+            }
+            assert_eq!(plan.pool_tokens, daemon.placement.pool_tokens, "{decode_lanes} lanes, {buckets:?}");
+            return Ok(());
+        }
         // Count actual FP8 request/reply spans, independently of V41SparkLinks
         // and the planner's DualDecode arm. Both prefill waves share one link.
         let rings = crate::shared::placement::spark_rings(64 << 20)?;

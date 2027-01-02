@@ -217,6 +217,22 @@ pub fn deepseek_v41_cache_requests(ranks: usize, slots: u64, replicated: bool) -
     }).collect()
 }
 
+/// Slopes for the stage-one pool ceiling. Only uncapped page planes
+/// grow with every group. A peer replicates KV values and scales, not indices.
+pub fn deepseek_v41_pool_memory(config: &Value, totals: &[u64], replicated: bool)
+    -> Result<Vec<cuteafd_loader_placement::placement::PoolMemory>, CacheGeometryError> {
+    deepseek_v41_cache_geometry(config, totals.len())?;
+    if replicated && totals.len() != 2 {
+        return Err(CacheGeometryError::Unsupported { family: "deepseek_v41", what: "replication requires two ranks" });
+    }
+    Ok(deepseek_v41_cache_requests(totals.len(), 1, replicated).into_iter().zip(totals)
+        .map(|(requests, &available_bytes)| {
+            let bytes_per_unit = requests.iter().filter(|r| matches!(r.pages, Some((_, u64::MAX))))
+                .map(|r| r.count * r.at(1)).sum();
+            cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit }
+        }).collect())
+}
+
 /// Exact target cache allocation, including bounded source page tables. Owners
 /// and records match `BackboneCache`; the geometry above reserves maximum
 /// tables so it remains independent of the selected pool.
@@ -375,6 +391,15 @@ mod tests {
         let a = single.ranks[0];
         let (b, c) = (dual.ranks[0], dual.ranks[1]);
         assert_eq!(a.persistent_unit_bytes, 455_680);
+        let budgets = [32 << 30; 2];
+        for replicas in [false, true] {
+            let memory = deepseek_v41_pool_memory(&config, &budgets, replicas).unwrap();
+            let before = deepseek_v41_cache_bytes(&config, 2, 16, 4096, replicas).unwrap();
+            let after = deepseek_v41_cache_bytes(&config, 2, 16, 4097, replicas).unwrap();
+            for gpu in 0..2 {
+                assert_eq!(memory[gpu].bytes_per_unit, after[gpu] - before[gpu]);
+            }
+        }
         assert_eq!(b.persistent_unit_bytes, 273_408);
         assert_eq!(c.persistent_unit_bytes, 182_272);
         assert_eq!(

@@ -3792,6 +3792,20 @@ def test_v41_heads_respects_rank_count_and_explicit_tp2(tmp_path, rtx, request_k
     assert ("--tp2-attention" in shlex.split(serve)) == dual
 
 
+@pytest.mark.parametrize("cold", [
+    {"error": "planner exited early"},
+    {"fits": False, "attention_placement": "heads", "hints": ["no room for graph reserve"]},
+])
+def test_v41_explicit_heads_preflight_fails_before_restart(tmp_path, cold):
+    keys = "RTX_GPUS=2\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "test/v41", keys, (0, 1),
+        restart=True, extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
+    assert result.returncode == 2 and "heads preflight failed; nothing was stopped" in result.stderr, result.stderr
+    assert ("planner exited early" if "error" in cold else "invalid deployment specification") in result.stderr
+    assert "serve-native " not in result.stderr
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
 def test_v41_explicit_heads_never_falls_back_to_layers(tmp_path):
     config = {"model_type": "deepseek_v41"}
     keys = "RTX_GPUS=2\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"

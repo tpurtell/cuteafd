@@ -150,11 +150,20 @@ pub struct Opaque {
 /// Nothing here is live at Ready, so it prices only the post-ready phases.
 pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool,
     buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode) -> Result<Opaque, Refusal> {
-    use cuteafd_loader_placement::{placement::graph_reserve::v41_buckets, placement::graph_reserve::v41_current};
+    Ok(graph_allowance_for_layout(ranks, rank, lanes, decode_rows, decode_graphs, buckets, false)?.0)
+}
+
+/// V4.1 keeps the 20/20 encoder-decoder source assignment when splitting heads.
+pub fn graph_allowance_for_layout(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decode_graphs: bool,
+    buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode, dual_attention: bool)
+    -> Result<(Opaque, Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>), Refusal> {
+    use cuteafd_loader_placement::placement::graph_reserve::v41_buckets;
     let buckets = v41_buckets(buckets, decode_graphs, decode_rows).map_err(Refusal::InvalidFact)?;
-    let resolved = v41_current(ranks, rank, lanes, decode_rows, decode_graphs, buckets)
+    let layout = crate::serving_capacity::V41GraphLayout { ranks, lanes, dual: dual_attention.then_some((20, 20)) };
+    let resolved = layout.reserve(rank, decode_rows, decode_graphs, buckets)
         .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-    Ok(graph_owner(rank, resolved))
+    let warning = layout.dual_warning(rank, decode_rows, &resolved);
+    Ok((graph_owner(rank, resolved), warning))
 }
 
 /// Keep the same arena owner when the native route has additional measured captures.
