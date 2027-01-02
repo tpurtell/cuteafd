@@ -330,6 +330,8 @@ fn solve_inner(
         let charge = cuteafd_loader_plan::placement::gqa_draft::GqaDraftCharge::new("lfm3.draft", draft::ARENA.into(), gpu,
             &drafter.snapshot, &drafter.config, drafter.representation, &drafter.layout, &drafter.weights)?;
         components.extend(charge.components(world, maximum)?);
+        let eager = std::env::var("CUDA_MODULE_LOADING").is_ok_and(|mode| mode.eq_ignore_ascii_case("eager"));
+        components.extend(draft_blas(maximum, eager));
         // A speculative step records its rows' gated inputs here until the accepted ones are committed.
         allocs.push(p::Allocation::buffer("lfm3.r0.conv-replay", gpu, draft::conv_replay_bytes(&cfg, s.head_rows) as u64,
             life, Category::Workspace, "convolution replay of a speculative step"));
@@ -425,4 +427,56 @@ fn solve_inner(
     placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "LFM3")?;
     let plan = p::solve_prepared(req, budgets, &Prepared(contract), &pool)?;
     Ok(plan)
+}
+
+fn draft_blas(maximum: u64, eager: bool) -> Vec<p::Component> {
+    use p::serving::{CUBLAS_HANDLE_OWNER, SM120_BLAS_HANDLE_BYTES, SM120_BLAS_INIT_BYTES, SM120_EAGER_BLAS_EXTRA_BYTES};
+    // The CuTe target never opens cuBLAS. DFlash2 borrows its tied BF16
+    // embedding, but prepares a GEMM handle beside GqaDraftCharge's scratch.
+    // SM120 driver 13.2 (#440): creating that handle after the selected
+    // modules added exactly 64 MiB in LAZY, including initialization.
+    let mut components = Vec::new();
+    let mut charge = |bytes, source| {
+        components.push(p::Component {
+            activation: p::Activation::always(),
+            bytes: p::ByteCurve::fixed(bytes, maximum),
+            kind: p::ComponentKind::PhysicalAllowance(p::Allowance {
+                location: p::Location::coordinator(0),
+                bytes,
+                lifetime: p::Lifetime { first: p::Phase::DraftLoad, last: p::Phase::Growth },
+                source,
+                assumed: false,
+            }),
+        });
+    };
+    charge(SM120_BLAS_HANDLE_BYTES, format!("{CUBLAS_HANDLE_OWNER}: lfm3/blas/serve"));
+    if eager {
+        // Eager loading also brings library modules and first-use kernels
+        // into the process. Use the shared SM120 initialization forecast.
+        charge(SM120_BLAS_INIT_BYTES + SM120_EAGER_BLAS_EXTRA_BYTES,
+            "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)".into());
+    }
+    components
+}
+
+#[test]
+fn draft_blas_begins_at_draft_load_and_counts_eager_modules_once() {
+    use p::serving::{SM120_BLAS_HANDLE_BYTES, SM120_BLAS_INIT_BYTES, SM120_EAGER_BLAS_EXTRA_BYTES};
+    let order = p::PhaseOrder::TARGET_THEN_DRAFT;
+    for eager in [false, true] {
+        let owners = draft_blas(1, eager);
+        for &phase in order.phases() {
+            let mut bytes = 0;
+            for owner in &owners {
+                let p::ComponentKind::PhysicalAllowance(a) = &owner.kind else { panic!("unexpected BLAS owner") };
+                if a.lifetime.contains(phase, order) {
+                    bytes += a.bytes;
+                }
+            }
+            let expected = if order.at_or_before(p::Phase::DraftLoad, phase) {
+                SM120_BLAS_HANDLE_BYTES + if eager { SM120_BLAS_INIT_BYTES + SM120_EAGER_BLAS_EXTRA_BYTES } else { 0 }
+            } else { 0 };
+            assert_eq!(bytes, expected, "{phase}, eager={eager}");
+        }
+    }
 }

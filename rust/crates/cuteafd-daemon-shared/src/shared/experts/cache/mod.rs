@@ -331,14 +331,14 @@ pub enum RepackStartError {
 
 /// Abstract asynchronous GPU repack backend (hardware DMA in production; deterministic mock in
 /// pure-CPU tests).
-pub trait RepackExecutor {
+pub trait RepackExecutor<P = Fitq2RepackPlan> {
     /// Start asynchronous repack copies for `plan` from staging `slot` at byte `slot_offset`.
     /// Returns a fence identifier polled via non-blocking [`Self::poll_repack`].
     fn start_repack(
         &mut self,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &P,
     ) -> std::result::Result<u64, RepackStartError>;
 
     /// Start asynchronous repack copies on logical `card` (`0..CARDS`). Single-card executors
@@ -348,7 +348,7 @@ pub trait RepackExecutor {
         card: usize,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &P,
     ) -> std::result::Result<u64, RepackStartError> {
         if card == 0 {
             self.start_repack(slot, slot_offset, plan)
@@ -428,15 +428,58 @@ impl<'a> RepackOwnerHold<'a> {
     }
 }
 
+/// One format per executor. The cache owns streams, event lifetimes and quarantine.
+/// A backend validates the move before launch, and may check asynchronous status
+/// only once the slot event has completed.
+pub(crate) trait CardRepack {
+    type Plan;
+    fn pull_bytes(plan: &Self::Plan, rank: usize, world: usize) -> Result<usize>;
+    fn prepare<'b>(
+        &'b mut self,
+        device: Device<'b>,
+        staging: CuteafdDeviceBuffer,
+        slot: usize,
+        plan: &'b Self::Plan,
+    ) -> Result<impl FnOnce(*mut c_void) -> Result<()> + 'b>;
+    fn complete(&self, _slot: usize) -> Result<()> { Ok(()) }
+}
+
+impl CardRepack for BTreeMap<usize, Fitq2LayerDeviceTarget> {
+    type Plan = Fitq2RepackPlan;
+
+    fn pull_bytes(plan: &Self::Plan, rank: usize, world: usize) -> Result<usize> {
+        ensure!(
+            plan.target_world == world && plan.target_rank == rank,
+            "repack plan rank {}/{} disagrees with card {rank}/{world}",
+            plan.target_rank, plan.target_world
+        );
+        Ok(plan.total_pull_bytes)
+    }
+
+    fn prepare<'b>(
+        &'b mut self,
+        device: Device<'b>,
+        staging: CuteafdDeviceBuffer,
+        _slot: usize,
+        plan: &'b Self::Plan,
+    ) -> Result<impl FnOnce(*mut c_void) -> Result<()> + 'b> {
+        let target = self.get(&plan.layer_id)
+            .with_context(|| format!("missing Fitq2LayerDeviceTarget for layer {}", plan.layer_id))?;
+        // SAFETY: the executor retains the leased source and destination owners
+        // through completion and invokes the closure on this card's stream.
+        Ok(move |stream| unsafe { plan.enqueue_gpu(device.library, staging, target, stream) })
+    }
+}
+
 /// Per-card construction parameters for [`GpuRepackExecutor::new_multi_card`].
-pub struct GpuCardRepackSpec<'a> {
+pub struct GpuCardRepackSpec<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
     pub device_id: i32,
     pub area: Option<AreaLease<'a>>,
     pub dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
-    pub targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+    pub targets: T,
 }
 
-struct GpuCardRepack<'a> {
+struct GpuCardRepack<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
     library: &'a NativeLibrary,
     device_id: i32,
     repack_stream: *mut c_void,
@@ -447,28 +490,16 @@ struct GpuCardRepack<'a> {
     /// Retains both `experts/pull-area` AND owning destination weight-arena handles until
     /// `repack_stream` is proven quiescent in `Drop`.
     owners: Option<RepackOwnerHold<'a>>,
-    targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+    targets: Option<T>,
+    busy: Vec<bool>,
 }
 
-impl<'a> GpuCardRepack<'a> {
+impl<'a, T> GpuCardRepack<'a, T> {
     fn new(
         library: &'a NativeLibrary,
-        spec: GpuCardRepackSpec<'a>,
+        spec: GpuCardRepackSpec<'a, T>,
         slot_count: usize,
     ) -> Result<Self> {
-        ensure!(
-            spec.targets.is_empty() || !spec.dest_owners.is_empty(),
-            "GpuRepackExecutor card {} requires owning destination weight-arena handles whenever targets are present",
-            spec.device_id
-        );
-        for (&layer_id, target) in &spec.targets {
-            ensure!(
-                target.descriptor_map.device_id == spec.device_id,
-                "GpuRepackExecutor card {} layer {layer_id} target sits on device {}",
-                spec.device_id,
-                target.descriptor_map.device_id
-            );
-        }
         let dev = Device {
             library,
             id: spec.device_id,
@@ -499,7 +530,8 @@ impl<'a> GpuCardRepack<'a> {
             slot_events,
             slot_timers: Vec::new(),
             owners: Some(RepackOwnerHold::new(spec.area, spec.dest_owners)),
-            targets: spec.targets,
+            targets: Some(spec.targets),
+            busy: vec![false; slot_count],
         };
         if trace::get().is_some() {
             // Each handle belongs to `card` at once, so a later failure destroys it on `dev`.
@@ -523,7 +555,7 @@ impl<'a> GpuCardRepack<'a> {
     }
 }
 
-impl Drop for GpuCardRepack<'_> {
+impl<T> Drop for GpuCardRepack<'_, T> {
     fn drop(&mut self) {
         // Drain all async repacks on this card's device before releasing events, stream, pull area
         // lease, and destination weight-arena owners. On unproven drain, permanently retain BOTH
@@ -538,6 +570,8 @@ impl Drop for GpuCardRepack<'_> {
             .take()
             .map_or(drained.is_ok(), |owners| owners.finish(drained));
         if !owners_released {
+            // Native backends may own weights and status buffers used by queued DMA.
+            std::mem::forget(self.targets.take());
             return;
         }
         let _ = dev.run(|| {
@@ -552,11 +586,11 @@ impl Drop for GpuCardRepack<'_> {
     }
 }
 
-/// Production GPU repack executor running async `copy_d2d_async` + `copy_d2d_2d_async` on each
+/// Production GPU repack executor running asynchronous copies or native kernels on each
 /// card's dedicated non-blocking `repack_stream` (`1..=2` RTX cards) with one ordering event per
 /// staging slot per card.
-pub struct GpuRepackExecutor<'a> {
-    cards: Vec<GpuCardRepack<'a>>,
+pub struct GpuRepackExecutor<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
+    cards: Vec<GpuCardRepack<'a, T>>,
     next_fence_id: u64,
     active_fences: BTreeMap<u64, (usize, usize)>,
 }
@@ -592,6 +626,39 @@ impl<'a> GpuRepackExecutor<'a> {
         specs: Vec<GpuCardRepackSpec<'a>>,
         slot_count: usize,
     ) -> Result<Self> {
+        for spec in &specs {
+            ensure!(
+                spec.targets.is_empty() || !spec.dest_owners.is_empty(),
+                "GpuRepackExecutor card {} requires owning destination weight-arena handles whenever targets are present",
+                spec.device_id
+            );
+            for (&layer_id, target) in &spec.targets {
+                ensure!(
+                    target.descriptor_map.device_id == spec.device_id,
+                    "GpuRepackExecutor card {} layer {layer_id} target sits on device {}",
+                    spec.device_id,
+                    target.descriptor_map.device_id
+                );
+            }
+        }
+        Self::from_cards(library, specs, slot_count)
+    }
+
+    pub fn target(&self, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
+        self.target_on_card(0, layer_id)
+    }
+
+    pub fn target_on_card(&self, card: usize, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
+        self.cards.get(card)?.targets.as_ref()?.get(&layer_id)
+    }
+}
+
+impl<'a, T> GpuRepackExecutor<'a, T> {
+    pub(crate) fn from_cards(
+        library: &'a NativeLibrary,
+        specs: Vec<GpuCardRepackSpec<'a, T>>,
+        slot_count: usize,
+    ) -> Result<Self> {
         ensure!(slot_count > 0, "GpuRepackExecutor requires slot_count > 0");
         ensure!(
             !specs.is_empty() && specs.len() <= CARDS,
@@ -613,14 +680,6 @@ impl<'a> GpuRepackExecutor<'a> {
         self.cards.len()
     }
 
-    pub fn target(&self, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
-        self.target_on_card(0, layer_id)
-    }
-
-    pub fn target_on_card(&self, card: usize, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
-        self.cards.get(card)?.targets.get(&layer_id)
-    }
-
     /// Synchronize every card's repack stream during orderly shutdown before tearing down device arenas.
     pub fn drain_shutdown(&self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
@@ -640,12 +699,12 @@ impl<'a> GpuRepackExecutor<'a> {
     }
 }
 
-impl RepackExecutor for GpuRepackExecutor<'_> {
+impl<T: CardRepack> RepackExecutor<T::Plan> for GpuRepackExecutor<'_, T> {
     fn start_repack(
         &mut self,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &T::Plan,
     ) -> std::result::Result<u64, RepackStartError> {
         self.start_repack_on_card(0, slot, slot_offset, plan)
     }
@@ -655,21 +714,15 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         card_idx: usize,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &T::Plan,
     ) -> std::result::Result<u64, RepackStartError> {
         let card_count = self.cards.len();
-        let Some(card) = self.cards.get(card_idx) else {
+        let Some(card) = self.cards.get_mut(card_idx) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "invalid repack card {card_idx} (cards={card_count})"
             )));
         };
-        if plan.target_world != card_count || plan.target_rank != card_idx {
-            return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "repack plan rank {}/{} disagrees with card {card_idx}/{card_count}",
-                plan.target_rank,
-                plan.target_world
-            )));
-        }
+        let bytes = T::pull_bytes(plan, card_idx, card_count).map_err(RepackStartError::PreEnqueue)?;
         let Some(area) = card.owners.as_ref().and_then(RepackOwnerHold::area) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "no pull area lease attached on card {card_idx}"
@@ -680,12 +733,11 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
                 "invalid repack staging slot {slot}"
             )));
         };
-        let Some(target) = card.targets.get(&plan.layer_id) else {
+        if card.busy[slot] {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "missing Fitq2LayerDeviceTarget for layer {} on card {card_idx}",
-                plan.layer_id
+                "repack staging slot {slot} already in use on card {card_idx}"
             )));
-        };
+        }
         let base = area.buffer();
         if base.device_id != card.device_id {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
@@ -699,19 +751,19 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             Err(e) => return Err(RepackStartError::PreEnqueue(e.into())),
         };
         if offset
-            .checked_add(plan.total_pull_bytes)
+            .checked_add(bytes)
             .is_none_or(|end| end > base.bytes)
         {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "repack card {card_idx} pull slot {slot} [{offset}..+{}] exceeds area {}",
-                plan.total_pull_bytes,
+                bytes,
                 base.bytes
             )));
         }
         // SAFETY: checked subrange of the live leased pull area on `card.device_id`.
         let pull_slot = CuteafdDeviceBuffer {
             ptr: unsafe { base.ptr.cast::<u8>().add(offset).cast() },
-            bytes: plan.total_pull_bytes,
+            bytes,
             ..base
         };
         let timer = card
@@ -722,6 +774,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             library: card.library,
             id: card.device_id,
         };
+        let launch = card.targets.as_mut().expect("live card").prepare(dev, pull_slot, slot, plan)
+            .map_err(RepackStartError::PreEnqueue)?;
         let mut enqueued = false;
         let launch_res = dev.run(|| {
             if let Some([start, _]) = timer {
@@ -731,8 +785,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             // Once `enqueue_gpu` starts issuing async copies, any subsequent error (including
             // `cuda_event_record` failure) MUST be treated as PostEnqueue so the caller quarantines!
             enqueued = true;
-            // SAFETY: `pull_slot` is owned by `card.owners` and `target` is live on `dev`.
-            unsafe { plan.enqueue_gpu(card.library, pull_slot, target, card.repack_stream)? };
+            card.busy[slot] = true;
+            launch(card.repack_stream)?;
             if let Some([_, end]) = timer {
                 // SAFETY: live timing event and stream on `dev`.
                 unsafe { card.library.cuda_event_record(end, card.repack_stream)? };
@@ -768,6 +822,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         // SAFETY: event is live on `card.device_id`.
         .run(|| unsafe { card.library.cuda_event_query(event) })?;
         if ready {
+            card.targets.as_ref().expect("live card").complete(slot)?;
+            self.cards[card_idx].busy[slot] = false;
             self.active_fences.remove(&fence_id);
         }
         Ok(ready)
@@ -793,7 +849,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
     }
 
     fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
-        let &(card_idx, _) = self
+        let &(card_idx, slot) = self
             .active_fences
             .get(&fence_id)
             .with_context(|| format!("unknown repack fence_id {fence_id}"))?;
@@ -804,6 +860,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         }
         // SAFETY: live repack stream on `card.device_id`.
         .run(|| unsafe { card.library.cuda_stream_synchronize(card.repack_stream) })?;
+        self.cards[card_idx].busy[slot] = false;
         self.active_fences.remove(&fence_id);
         Ok(())
     }

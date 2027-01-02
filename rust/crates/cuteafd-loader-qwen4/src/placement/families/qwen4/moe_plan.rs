@@ -8643,15 +8643,15 @@ pub mod tests {
             for (label, sequences, ctx, chunk, mtp, dflash2, exp_hard_mib, expect_warn) in [
                 ("live_C=8_off_4096", 8u32, 4_096u64, default_chunk, false, false, [156u64, 156], false),
                 ("live_C=16_off_32768", 16, 32_768, default_chunk, false, false, [156, 156], false),
-                ("live_C=16_dflash2_32768_chunk1024", 16, 32_768, 1_024, false, true, [172, 174], false),
-                ("live_C=16_dflash2_32768", 16, 32_768, default_chunk, false, true, [212, 216], false),
-                ("live_C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [212, 216], false),
-                ("live_C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [240, 242], true),
+                ("live_C=16_dflash2_32768_chunk1024", 16, 32_768, 1_024, false, true, [182, 180], false),
+                ("live_C=16_dflash2_32768", 16, 32_768, default_chunk, false, true, [224, 220], false),
+                ("live_C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [224, 220], false),
+                ("live_C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [252, 248], true),
                 ("live_C=16_off_1M", 16, 1_048_576, default_chunk, false, false, [156, 156], true),
-                ("live_C=16_dflash2_1M", 16, 1_048_576, default_chunk, false, true, [280, 284], true),
-                ("live_C=32_mtp_32768", 32, 32_768, default_chunk, true, false, [240, 242], true),
-                ("live_C=64_off_1M", 64, 1_048_576, default_chunk, false, false, [220, 224], true),
-                ("live_C=64_mtp_1M", 64, 1_048_576, default_chunk, true, false, [358, 364], true),
+                ("live_C=16_dflash2_1M", 16, 1_048_576, default_chunk, false, true, [296, 290], true),
+                ("live_C=32_mtp_32768", 32, 32_768, default_chunk, true, false, [254, 248], true),
+                ("live_C=64_off_1M", 64, 1_048_576, default_chunk, false, false, [234, 230], true),
+                ("live_C=64_mtp_1M", 64, 1_048_576, default_chunk, true, false, [378, 372], true),
             ] {
                 let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
                 s.attention = AttentionPlacement::Heads;

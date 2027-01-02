@@ -2020,7 +2020,7 @@ impl<'a> RoutedExperts<'a> {
         use crate::shared::{
             experts::rtx::{
                 exl3::fitq2::{CardExperts, RtxRoutedPreflight},
-                push::{CoordinatorExperts, CoordinatorPush, NoDense, PushPolicy, PushedExperts},
+                push::{CoordinatorExperts, CoordinatorPush, NoOperands, PushPolicy, PushedExperts},
             },
             memory::push_fitq2::{RoutedPush, RtxSet},
         };
@@ -2063,7 +2063,7 @@ impl<'a> RoutedExperts<'a> {
             }
             let experts = CoordinatorExperts::Fitq2(sets.into_boxed_slice());
             let push = CoordinatorPush::prepare_alone_view(view, None, world, Some(experts))?;
-            let (received, ()) = push.receive_with::<NoDense, _>(devices.to_vec(), None, 0, None, || ());
+            let (received, ()) = push.receive_with::<NoOperands, _>(devices.to_vec(), None, 0, None, || ());
             let ranks = received?.context("NemoChonk FITQ 2.0 RTX push did not commit")?;
             ensure!(ranks.len() == world, "NemoChonk FITQ 2.0 RTX push rank count changed");
             Ok(cards.into_iter().zip(ranks))

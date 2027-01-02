@@ -280,6 +280,22 @@ pub fn admit(
             baseline,
         });
         let mut fixed_weights = ResidentWeights(0);
+        // Without a remote suffix all fixed requests are known before solving.
+        // Feed the shared pool physical lists for split owners, including the
+        // small TP2 control words hidden behind large receive planes.
+        let mut split = BTreeMap::<&str, Vec<u64>>::new();
+        let mut independent = 0;
+        if sparks == 0 {
+            for owner in &prepared.physical_backings[rank] {
+                let name = match owner.backing.as_str() {
+                    "target TP2 receive planes" | "target TP2 control" => "target TP2 peer exchange",
+                    name if owner.requests.len() > 1 => name,
+                    _ => continue,
+                };
+                split.entry(name).or_default().extend(&owner.requests);
+            }
+            independent = independent_backing_slack(split.values().flatten().copied())?;
+        }
         for item in &device.items {
             if source.reserve.contains(item)
                 || source.preweight.is_some()
@@ -291,12 +307,26 @@ pub fn admit(
                 continue;
             }
             let id = format!("ernie.gpu{rank}.{}", item.group);
+            if sparks == 0 && item.group == ALLOCATION_GRANULARITY_GROUP {
+                // The split receipts below already own their independent tails.
+                let rest = item.bytes.checked_sub(independent).context("ERNIE split backing slack")?;
+                if rest != 0 {
+                    contract.components.push(physical(location, &item.group, fixed(rest), Lifetime::RESIDENT)?);
+                }
+                continue;
+            }
+            if let Some(requests) = split.remove(item.group.as_str()) {
+                if let Some(tail) = request_list_tail(&id, location, Lifetime::RESIDENT, requests, maximum)? {
+                    contract.components.push(tail);
+                }
+            }
             contract.components.push(item_owner(location, item, &id, maximum)?);
             if matches!(item.group.as_str(), "embedding" | "target core" | "dSpark weight arena") {
                 fixed_weights = fixed_weights.checked_add(ResidentWeights(item.bytes))?;
                 contract.components.push(weight(location, id, item.bytes, maximum));
             }
         }
+        ensure!(split.is_empty(), "ERNIE missing split request owners: {:?}", split.keys());
         let draft_bytes = prepared.draft_ranks.get(rank).map_or(0, |draft| draft.arena.bytes() as u64);
         ensure!(
             Some(fixed_weights.0)
@@ -377,6 +407,9 @@ pub fn admit(
             owner.activation = nonempty.clone();
             contract.components.push(owner);
         }
+    }
+    if sparks == 0 {
+        contract.add_small_request_pool();
     }
     let mut workers =
         spark_suffixes(input, source, prepared.spark.as_ref(), routed, &counts, &mut contract, &mut budgets)?;

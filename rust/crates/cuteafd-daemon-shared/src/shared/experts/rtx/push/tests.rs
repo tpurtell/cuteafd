@@ -4,8 +4,10 @@ use crate::shared::memory::device::Device;
 use anyhow::Context;
 use cuteafd_loader_placement::push_load::Credentials;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, push_ring::DEFAULT_SLOT_BYTES};
-use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
-use std::{collections::BTreeMap, fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
+use cuteafd_loader_placement::{push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
+#[cfg(test)]
+use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
+use std::{fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
 
 
 #[cfg(test)]
@@ -602,7 +604,7 @@ fn dense_error_mount_group(library: &cuteafd_ffi::NativeLibrary, root: &std::pat
         Ok(prepared)
     });
     let devices = [Device { library, id: 0 }, Device { library, id: 1 }];
-    let dense: Option<Result<(Vec<DensePlan>, Vec<NoDense>)>> = Some(Err(anyhow::anyhow!("injected dense planning error")));
+    let dense: Option<Result<(Vec<DensePlan>, Vec<NoOperands>)>> = Some(Err(anyhow::anyhow!("injected dense planning error")));
     let (pushed, ()) = push.receive_with(devices.to_vec(), Some(catalog), sparks, dense, || ());
     assert!(pushed.is_err(), "an uncommitted required coordinator group must fail startup after draining");
     assert!(!driver.join().map_err(|_| anyhow::anyhow!("driver panicked"))??, "the group driver must not prepare a group");
@@ -794,6 +796,15 @@ pub(crate) fn receive_fitq2<'a, D: PushDestination<Delivered = ()>>(
     Ok(ready)
 }
 
+/// As [`receive_fitq2`] for an RTX rank without experts.
+#[cfg(test)]
+pub(crate) fn receive_dense<D: PushDestination<Delivered = ()>>(device: Device<'_>, root: &std::path::Path,
+    plan: DensePlan, dense: D) -> Result<()> {
+    let received = receive_planned(device, None, root, plan, dense, Vec::new(), 3, 2)?;
+    anyhow::ensure!(received.is_empty(), "{} expert sets on a rank without experts", received.len());
+    Ok(())
+}
+
 fn receive_planned<'a, D: PushDestination<Delivered = ()>>(
     device: Device<'a>, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
     root: &std::path::Path, dense_plan: DensePlan, dense: D, tp2: Vec<CoordinatorExpertPlan>,
@@ -834,7 +845,9 @@ fn receive_planned<'a, D: PushDestination<Delivered = ()>>(
             let at = index % slots as usize;
             file.write_all_at(&bytes, at as u64 * u64::from(slot_bytes))?;
             conn.send_event(&Event::Filled { slot: at as u32, len: bytes.len() as u32 })?;
-            let (release, _) = conn.next_request()?.context("missing slot release")?;
+            let Some((release, _)) = conn.next_request()? else {
+                anyhow::bail!("rank candidate rejected: {}", read_control(&coordinator)?["reason"]);
+            };
             anyhow::ensure!(matches!(release, Request::Release { slot } if slot == at as u32), "release order");
             index += 1;
             Ok(())
@@ -868,7 +881,8 @@ fn receive_planned<'a, D: PushDestination<Delivered = ()>>(
         }
         if !packer.is_empty() { send(packer.finish().0)?; }
         conn.send_event(&Event::Done)?;
-        anyhow::ensure!(read_control(&coordinator)?["success"] == true, "rank candidate rejected");
+        let completed = read_control(&coordinator)?;
+        anyhow::ensure!(completed["success"] == true, "rank candidate rejected: {}", completed["reason"]);
         write_control(&mut coordinator, &serde_json::json!({"message":"commit", "success": true}))?;
         Ok(())
     });
@@ -885,7 +899,10 @@ fn receive_planned<'a, D: PushDestination<Delivered = ()>>(
         let _ = cuteafd_loader_placement::push_load::Conn::connect(&socket);
     }
     let served = server.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked"))?;
-    let received = received?;
+    let received = received.map_err(|error| match &served {
+        Err(cause) => error.context(format!("{cause:#}")),
+        Ok(()) => error,
+    })?;
     served?;
     received.context("pushed rank fell back")
 }
@@ -1197,7 +1214,7 @@ pub fn serve_group(snapshot: &std::path::Path, gpus: u32, before_slot: impl FnMu
 }
 
 /// Push a layout without Sparks through [`load_fitq2_alone`] and compare every arena with mounted staging. `bind` gets
-/// each rank's dense arena.
+/// each rank's dense arena. Ranks without `routed` layers receive their dense weights alone.
 #[cfg(feature = "test-support")]
 pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
@@ -1217,10 +1234,11 @@ pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::
     for (rank, owners) in delivered.into_iter().enumerate() {
         compare_dense(&owners.core, &mounted(rank)?).with_context(|| format!("rank {rank}/{N}"))?;
         bind(rank, &owners.core)?;
-        let mut sets = owners.routed.into_iter();
-        let ready = sets.next().context("no routed arena")?;
-        anyhow::ensure!(sets.next().is_none(), "more than one routed arena");
-        compare_routed(devices[rank], view, &routed[rank], ready).with_context(|| format!("rank {rank}/{N}"))?;
+        let arenas = owners.routed.len();
+        anyhow::ensure!(arenas == usize::from(!routed[rank].is_empty()), "rank {rank}/{N}: {arenas} routed arenas");
+        for ready in owners.routed {
+            compare_routed(devices[rank], view, &routed[rank], ready).with_context(|| format!("rank {rank}/{N}"))?;
+        }
     }
     Ok(())
 }

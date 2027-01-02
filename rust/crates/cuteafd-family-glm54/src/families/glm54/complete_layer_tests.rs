@@ -173,8 +173,7 @@ fn complete_layers_run_like_pinned_ones() -> Result<()> {
         let (filled, pinned) = (start(boundary, share, 0, enough)?, start(boundary, share, WHOLE.len(), 1 << 30)?);
         let caches = [&filled, &pinned].map(|start| start.planned.admitted.partial_expert_cache.as_ref().unwrap());
         // The same workspace, and the same images of the layers.
-        let decode_rows = filled.planned.launch.shape.decode_rows;
-        for cache in caches { assert_eq!(CacheWorkspace::of(cache, decode_rows), CacheWorkspace::Prefill, "{boundary}"); }
+        for cache in caches { assert_eq!(CacheWorkspace::of(cache), CacheWorkspace::Prefill, "{boundary}"); }
         assert_eq!((caches[0].workspace_rows, caches[0].card_workspace), (caches[1].workspace_rows, caches[1].card_workspace), "{boundary}");
         for layer in WHOLE {
             let [of, like] = caches.map(|cache| format!("{:?}", cache.rtx_layers.iter().find(|(id, _)| *id == layer).unwrap()));

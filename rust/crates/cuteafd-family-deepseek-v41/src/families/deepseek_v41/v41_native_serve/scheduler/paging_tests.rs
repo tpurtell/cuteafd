@@ -325,7 +325,7 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
 
 /// The arguments of a server with one decode lane, whose tokenizer is written to `directory`.
 pub(super) fn server_args(directory: &std::path::Path) -> Result<crate::cli::NativeServeArgs> {
-    std::fs::write(directory.join("tokenizer.json"), r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
+    std::fs::write(directory.join("tokenizer.json"), r#"{"version":"1.0","added_tokens":[{"id":2,"content":"<｜User｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
     let argv = ["cuteafd", "serve-native", "--snapshot", directory.to_str().unwrap(), "--native-lib", "/native.so",
         "--concurrency", "2", "--decode-lanes", "1", "--max-context-tokens", "512"];
     let crate::cli::Commands::ServeNative(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv)?.command else { unreachable!() };

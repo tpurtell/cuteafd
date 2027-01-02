@@ -59,6 +59,8 @@ impl CardLayers {
 
     pub fn need_no_spark(&self, layer: usize) -> bool { self.need_no_spark.contains(&layer) }
 
+    pub fn all(&self) -> &BTreeSet<usize> { &self.need_no_spark }
+
     /// Only the layers pinned whole.
     pub fn pinned(&self) -> &BTreeSet<usize> { &self.pinned }
 }

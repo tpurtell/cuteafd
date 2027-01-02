@@ -41,7 +41,16 @@ impl Drop for Area<'_> {
 /// proof they stay until the process ends.
 #[derive(Clone)]
 pub struct AreaLease<'a>(Rc<Area<'a>>);
-impl AreaLease<'_> {
+impl<'a> AreaLease<'a> {
+    #[cfg(test)]
+    pub(crate) fn without_transport(memory: impl AreaMemory + 'a) -> Self {
+        Self(Rc::new(Area {
+            memory: ManuallyDrop::new(Box::new(memory)),
+            quiet: Arc::new(AtomicBool::new(true)),
+        }))
+    }
+
+
     pub fn buffer(&self) -> CuteafdDeviceBuffer { self.0.memory.buffer() }
 }
 

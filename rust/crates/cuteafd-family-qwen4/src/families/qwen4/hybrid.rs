@@ -346,7 +346,7 @@ impl Opened {
         let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, attention, moe, rows, args, Some(candidate))? {
             match policy.plan(|| CoordinatorPush::prepare_alone(source, Some(catalog), gpus, Some(experts)))? {
                 Some(push) => {
-                    let (pushed, ()) = push.receive_with::<rtx::push::NoDense, _>(devices.to_vec(), Some(catalog), 0, None, || ());
+                    let (pushed, ()) = push.receive_with::<rtx::push::NoOperands, _>(devices.to_vec(), Some(catalog), 0, None, || ());
                     policy.committed(pushed).context("Qwen admitted routed expert push")?
                 }
                 None => None,
@@ -642,7 +642,7 @@ impl Opened {
             };
             match policy.plan(|| CoordinatorPush::prepare_alone(source, None, push_world, Some(experts)))? {
                 Some(push) => {
-                    let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(
+                    let (pushed, ()) = push.receive_sets_with::<rtx::push::NoOperands, _>(
                         devices[..push_world].to_vec(), None, 0, None, || ());
                     policy.committed(pushed).context("Qwen4 MoE routed expert push")?
                 }

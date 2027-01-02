@@ -56,7 +56,7 @@ pub fn validate_kv_launch(
         if attention == AttentionPlacement::Heads && kv_format.is_bms() {
             return Err(refused(
                 format!(
-                    "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=heads"
+                    "Hy4 2-GPU BMS MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=heads"
                 ),
                 "Use ATTENTION_PLACEMENT=auto or context for BMS pages.",
             ));

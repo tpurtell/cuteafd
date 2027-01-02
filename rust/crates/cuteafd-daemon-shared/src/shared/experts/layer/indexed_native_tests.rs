@@ -403,3 +403,138 @@ fn replay(nvfp4: bool, cases: &[(u32, u32)]) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA and CUTEAFD_NATIVE_LIB"]
+fn staged_w4a4_tp_round_trip() -> Result<()> {
+    use crate::shared::{
+        experts::{
+            cache::{
+                nvfp4_repack::executor::{Nvfp4Card, Nvfp4Move, Nvfp4Pull},
+                GpuCardRepackSpec, GpuRepackExecutor, RepackExecutor, RepackStartError,
+            },
+            pull_transport::{AreaLease, AreaMemory},
+        },
+        memory::device::Allocation,
+    };
+    use std::rc::Rc;
+    struct TestArea<'a>(Allocation<'a>);
+    impl AreaMemory for TestArea<'_> {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0.buffer
+        }
+    }
+    // SAFETY: explicitly selected native artifact for V4.1.
+    let library = unsafe {
+        NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
+    library.cuda_set_device(0)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = Stream::new(device)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let read = |w: &ExpertWeights<'_>, slot| -> Result<Vec<u8>> {
+        let mut image = Vec::new();
+        for p in w.nvfp4_slot(device, slot)? {
+            let start = image.len();
+            image.resize(start + p.bytes, 0);
+            stream.copy_d2h(&mut image[start..], p)?;
+        }
+        Ok(image)
+    };
+    let stage = |pull: &Nvfp4Pull, images: &[Vec<u8>]| -> Result<Allocation<'_>> {
+        let mut bytes = vec![0; pull.staging_bytes()];
+        for (rank, range) in pull.source_images() {
+            bytes[range].copy_from_slice(&images[rank]);
+        }
+        let area = Allocation::new(device, bytes.len(), TEST)?;
+        library.copy_h2d(area.buffer, &bytes)?;
+        Ok(area)
+    };
+    let split = |images: &[Vec<u8>]| -> Result<Vec<Vec<u8>>> {
+        (0..3)
+            .map(|rank| {
+                let target = ExpertLayer::BackboneSparkTp {
+                    layer: 1,
+                    world: 3,
+                    rank,
+                };
+                let pull = Nvfp4Pull::for_test(target, images.len())?;
+                let mut weights = compact_nvfp4(&library, target)?;
+                runtime.block_on(pull.repack(&stream, &stage(&pull, images)?, &mut weights, 1))?;
+                read(&weights, 1)
+            })
+            .collect()
+    };
+    let full = compact_nvfp4(&library, ExpertLayer::BackboneFull { layer: 1 })?;
+    let original = read(&full, 0)?;
+    let calibration = &original[original.len() - 16..];
+    let sparks = split(std::slice::from_ref(&original))?;
+    for image in &sparks {
+        assert_eq!(&image[image.len() - 16..], calibration);
+    }
+    let mut cards = Vec::new();
+    let mut requests = Vec::new();
+    let mut owners = Vec::new();
+    for rank in 0..2 {
+        let target = ExpertLayer::BackboneTp2 { layer: 1, rank };
+        let weights = Rc::new(compact_nvfp4(&library, target)?);
+        let pull = Rc::new(Nvfp4Pull::for_test(target, 3)?);
+        cards.push(GpuCardRepackSpec {
+            device_id: 0,
+            area: Some(AreaLease::without_transport(TestArea(stage(
+                &pull, &sparks,
+            )?))),
+            dest_owners: vec![],
+            targets: Nvfp4Card {
+                layers: [(1, Rc::clone(&weights))].into(),
+            },
+        });
+        requests.push(Nvfp4Move {
+            pull,
+            destination: 1,
+        });
+        owners.push(weights);
+    }
+    let untouched = [read(&owners[0], 0)?, read(&owners[1], 0)?];
+    let mut executor = GpuRepackExecutor::new_nvfp4(&library, cards, 1)?;
+    assert!(matches!(
+        executor.start_repack(0, 0, &requests[1]),
+        Err(RepackStartError::PreEnqueue(_))
+    ));
+    requests[0].destination = 2;
+    assert!(matches!(
+        executor.start_repack(0, 0, &requests[0]),
+        Err(RepackStartError::PreEnqueue(_))
+    ));
+    requests[0].destination = 1;
+    let fences = [0, 1].map(|rank| {
+        executor
+            .start_repack_on_card(rank, 0, 0, &requests[rank])
+            .unwrap()
+    });
+    executor.drain_shutdown()?;
+    for fence in fences {
+        assert!(executor.poll_repack(fence)?);
+    }
+    for (weights, before) in owners.iter().zip(untouched) {
+        ensure!(
+            read(weights, 0)? == before,
+            "neighboring NVFP4 slot overwritten"
+        );
+    }
+    let images = [read(&owners[0], 1)?, read(&owners[1], 1)?];
+    for image in &images {
+        assert_eq!(&image[image.len() - 16..], calibration);
+    }
+    ensure!(
+        split(&images)? == sparks,
+        "NVFP4 TP3 -> TP2 -> TP3 bytes changed"
+    );
+    Ok(())
+}

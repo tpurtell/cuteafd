@@ -242,7 +242,7 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         held,
     ));
     notes.extend(admitted.partial_expert_cache.as_ref().map(|cache| format!("GLM-5.4: {}",
-        cuteafd_loader_placement::placement::expert_cache::workspace_note(cache, launch.shape.decode_rows))));
+        cuteafd_loader_placement::placement::expert_cache::workspace_note(cache))));
     let mut devices = fitq_layout::devices(
         ID,
         &placed,

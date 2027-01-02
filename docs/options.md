@@ -84,21 +84,32 @@ an explicit Docker byte size (minimum `6m`, for example `64g`) is clamped to
 `MemAvailable`; `off` omits the Docker memory flags. In all modes `./build.sh`
 fails closed if `MemAvailable < 32 GiB` on the granted exclusive Spark and logs
 the host memory state. `./build.sh` acquires `release-build,export-mem,build,sparks:1` without
-`--exclusive` or legacy fallback (refusing immediately if started inside an
-enclosing lease, on a borrowed worker ticket, or on a nested pass-through
-ticket with empty `slots` — start `./build.sh` without `--locks`), drops
-`export-mem`, the granted seed Spark, and `build` as each phase completes via
-parent-serialized `peerswarm resource drop` (gracefully keeping locks held on
-Option Z `#876` handoff-credit refusal, with bounded pre-Phase-5 retry governed
-by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`, default `120` s, `0` disables retry),
-stages the Spark image archive to `release-stage/<tag>-<pid>.tar.zst` (deleted
-after the final target verifies and on `EXIT`, except preserved on Phase 5
-exit-`75` lock-wait timeout along with pending image tags and continuation
-instructions), enables Spark `kache` L2, distributes and promotes one Spark at
-a time under full exclusive member+companion locks waiting up to
+`--exclusive` or legacy fallback (passing `--prefer kakapo,cassowary` by
+default on `sparks:1`; `--spark-hosts HOST,...` and `--seed HOST` /
+`CUTEAFD_RELEASE_SEED_HOST` apply hard `--pool-allow sparks=...` candidate
+filtering intersected fail-closed, filtering default `--prefer` to the
+allowlist and omitting it when pinned to a single seed host; refusing
+immediately if started inside an enclosing lease, on a borrowed worker ticket,
+or on a nested pass-through ticket with empty `slots` — start `./build.sh`
+without `--locks`), isolates the lease holder in its own session (`setsid`) so
+foreground `Ctrl-C` does not drop the Spark lease before remote cancellation
+and cleanup complete, drops `export-mem`, the granted seed Spark, and `build`
+as each phase completes via parent-serialized `peerswarm resource drop`
+(gracefully keeping locks held on Option Z `#876` handoff-credit refusal, with
+bounded pre-Phase-5 retry governed by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`,
+default `120` s, `0` disables retry), stages the Spark image archive to
+`release-stage/<tag>-<pid>.tar.zst` (deleted after the final target verifies
+and on non-`75` `EXIT` before promotion starts, when zero complete tags have
+moved; preserved on Phase 5 exit-`75` lock-wait timeout along with pending
+image tags and continuation instructions), enables Spark `kache` L2,
+distributes and promotes one Spark at a time under full exclusive
+member+companion locks waiting up to
 `CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS` (default `14400` s = 4 hours) per
-busy host, and promotes all Spark hosts first before moving the coordinator
-(`raptor`) tag last.
+busy host, preserves pending images once Phase 5 tag promotion starts so a
+single host failure cannot delete finished release images after earlier Sparks
+have promoted, promotes all Spark hosts first before moving the coordinator
+(`raptor`) tag last, and removes the temporary coordinator pending tag once the
+final `docker tag` succeeds.
 
 Under a newly generated PeerSwarm durable job, the coordinator export and
 canonical ephemeral dev/suite containers carry exact job-generation labels and
@@ -1881,7 +1892,7 @@ support draft/MTP comparisons or `--save-logits`.
 | `SERVED_MODEL_ID` | `MODEL_ID` | string | Public id in the API. |
 | `INSTANCE` | unset | `[A-Za-z0-9_.-]` | Namespaces containers and state. |
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
-| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
+| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks; set `CUTEAFD_WIP_SPARK_PREFER` to opt into preferred member ordering without changing the default pool order). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
 
 Dual-use 3-slot WIP build seeds (`kakapo`, `cassowary` — also serving Sparks
 ranks 6–7 on 200G RoCE) are contacted only after their PeerSwarm seed lease is
@@ -1993,6 +2004,24 @@ with an absolute path on the coordinator and all Sparks. Paths must omit
 `.` and `..` components, commas, double quotes and line breaks. Use a dedicated
 directory owned by and writable by the local launch user. It survives
 `--restart` and image changes. This mount alone does not enable compilation.
+
+For internal coordinator preflight, `cuteafd plan --layout --expert-aot-bundle FILE`
+takes a JSON object with `schema` equal to `1` and a nonempty `packages` array.
+Each entry names a `family` (`exl3` or `fp8`), embeds its exporter’s Stage A
+`metadata` object, and lists matching build `options` as strings without role,
+output or toolchain arguments. The planner resolves the selected packages in
+`CUTEAFD_KERNEL_CACHE_DIR` before admission and holds their pins until it exits.
+Set `CUTEAFD_AOT_OFFLINE=1` to require cache hits. This requires the installed
+coordinator compiler kit and leaves serving defaults unchanged.
+
+For V4.1 native EXL3 on local RTX, use `cuteafd plan --layout --expert-aot-discover FILE`
+with `--spark-ranks 0 --speculator off --exl3-prefill exact --exl3-decode exact`.
+This internal preflight derives the coordinator package from checkpoint headers,
+TP width and resolved prefill capacity. It runs metadata prediction in an export
+slot, admits against that prediction, then resolves and pins the verified package.
+It writes the bundle to a new file for Python-free offline replay with
+`--expert-aot-bundle FILE`. Discovery requires Python and online cache mode.
+Serving and the default planner still use installed manifests.
 
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
@@ -3591,7 +3620,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `PREFIX_CACHE_MARK_MIB` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_DRAFT` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `PREFIX_PARTIAL` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ |
-| `PREFIX_POINT_BOUNDARIES` | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `PREFIX_POINT_BOUNDARIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `GLM5_FLASH_PREFIX_MARKS` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `GLM5_FLASH_KDA_STATE` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `GLM5_FLASH_INDEX_CACHE` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |

@@ -5,7 +5,7 @@ use cuteafd_loader::plan::testing::BudgetedPlanInput;
 use cuteafd_core::{memory_layout::DeviceKind, ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership,
     ExpertPlacement, MediaMode, PlanOptions};
-use cuteafd_loader_placement::placement::{SparkAssignment, SparkWorkingSet};
+use cuteafd_loader_placement::placement::SparkWorkingSet;
 use cuteafd_loader_plan::plan::{layout::planned_spark_executions_for_world, spark_executions::SparkBackend};
 use cuteafd_transport::worker_selection::ModelAdmission;
 

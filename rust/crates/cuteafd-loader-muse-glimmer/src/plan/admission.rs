@@ -650,6 +650,34 @@ fn dense_geometries(
     geometries
 }
 
+/// A single stacked ingress is valid only when all four projections of each
+/// layer read the same H128 signs. Other packages keep their individual GEMMs.
+pub fn attention_stack(dense: &[DenseProjectionStaging]) -> Option<cuteafd_ffi::dense_trellis::A8StackKey> {
+    use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::FITQ_Q4K6};
+    let projections: std::collections::BTreeMap<_, _> = dense.iter().map(|d| (d.stem.as_str(), d)).collect();
+    let mut key = None;
+    for q in dense.iter().filter(|d| d.stem.ends_with(".self_attn.q_proj")) {
+        let prefix = q.stem.strip_suffix("q_proj")?;
+        let mut widths = Vec::new();
+        for name in ["q", "k", "v", "gate"] {
+            let d = *projections.get(format!("{prefix}{name}_proj").as_str())?;
+            if d.side != TrellisSide::Output || d.marker as usize != FITQ_Q4K6 || d.input_range != q.input_range
+                || d.local_shape[1] != q.local_shape[1] || d.sign_in_record != q.sign_in_record
+                || d.in_signs_part != q.in_signs_part
+            {
+                return None;
+            }
+            widths.push(d.local_shape[0]);
+        }
+        let group = cuteafd_ffi::dense_trellis::A8StackKey::new(q.local_shape[1], widths, 6, "fitq_q4k6")?.planar();
+        if key.as_ref().is_some_and(|first| first != &group) {
+            return None;
+        }
+        key = Some(group);
+    }
+    key
+}
+
 /// Resolve Muse-Glimmer's dense FITQ2 prefill policy from `EXL3_PREFILL` without a manifest
 /// (offline planning / `--check-headers`). On FITQ2 with compatible activation blocks, `auto` uses INT8
 /// (refusing packages lacking Glimmer A8 prefill programs with no 16-bit fallback); explicit
@@ -1340,6 +1368,18 @@ pub fn dense_scratch_layout(
             scratch = Some(layout);
         }
     }
+    // The existing widest single projection already owns both planes.
+    // Check that invariant against the installed stack before accepting it.
+    if decode_policy.is_int8() {
+        if let (Some(manifest), Some(key), Some(layout)) = (manifest, attention_stack(dense), &mut scratch) {
+            let stripe = decode_width.min(FITQ_A8_DECODE_COMPILED_ROWS);
+            if let Some(bundle) = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, stripe)? {
+                let before = layout.clone();
+                layout.cover_a8_decode_stack(stripe, key.output(), bundle.scratch)?;
+                ensure!(*layout == before, "Glimmer attention stack exceeds admitted projection scratch");
+            }
+        }
+    }
     Ok(scratch)
 }
 
@@ -1349,6 +1389,15 @@ fn validate_dense_live_manifest(
     decode_policy: fitq_decode::Policy,
     decode_rows: usize,
 ) -> Result<()> {
+    if decode_policy.is_int8() {
+        if let Some(key) = attention_stack(dense) {
+            let stripe = decode_rows.min(FITQ_A8_DECODE_COMPILED_ROWS);
+            if cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, stripe)?.is_some() {
+                cuteafd_ffi::dense_trellis::package_a8_stack_live(manifest, &key, stripe)?
+                    .context("Glimmer INT8 attention stack missing live programs")?;
+            }
+        }
+    }
     let entries = manifest["programs"]
         .as_array()
         .context("Glimmer manifest missing programs array")?;

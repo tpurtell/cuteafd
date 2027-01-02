@@ -86,6 +86,10 @@ pub struct V41Prefix<'r, 'a, 'w, C: DraftChain<'a>> {
     units: usize,
     /// Capture lane of the next queued capture (`queue_capture`'s ticket is the lane).
     lane: Cell<usize>,
+    /// Optional planner mapping a restored committed source frontier (`<= plan.target_end`) to
+    /// the first prefill segment target (`<= plan.target_end`), so `restore_with` configures CED
+    /// encoder/replay phase targets for the first intermediate snapshot point.
+    first_target: Option<&'r dyn Fn(usize) -> usize>,
 }
 
 /// The mark arenas, allocated before serving: target marks on the backbone's prefix-copy
@@ -270,8 +274,23 @@ pub fn plan(hit: RestoreCandidate<'_>) -> RestorePlan {
 impl<'r, 'a, 'w, C: DraftChain<'a>> V41Prefix<'r, 'a, 'w, C> {
     pub fn new(requests: &'r mut Requests<'a>, draft: Option<&'r mut DraftRuntime<'w, 'a, C>>, arena: &'r Arenas<'a>)
         -> Self {
+        Self::with_first_target(requests, draft, arena, None)
+    }
+    pub fn with_first_target(
+        requests: &'r mut Requests<'a>,
+        draft: Option<&'r mut DraftRuntime<'w, 'a, C>>,
+        arena: &'r Arenas<'a>,
+        first_target: Option<&'r dyn Fn(usize) -> usize>,
+    ) -> Self {
         let units = requests.cache().unit_capacity();
-        Self { requests: RefCell::new(requests), draft: RefCell::new(draft), arena, units, lane: Cell::new(0) }
+        Self {
+            requests: RefCell::new(requests),
+            draft: RefCell::new(draft),
+            arena,
+            units,
+            lane: Cell::new(0),
+            first_target,
+        }
     }
     /// Retention misses are advisory, but a failed drain or rollback must
     /// stop the scheduler before releasing any request bound to this bank.
@@ -370,6 +389,11 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
         }
         self.bind_units(placement, plan.lag.source_end).map_err(boxed)?;
         let mut requests = self.requests.borrow_mut();
+        let restored_end = if plan.restores_mark() { plan.snapshot_end } else { plan.lag.source_end };
+        let segment_end = self
+            .first_target
+            .map_or(plan.target_end, |select| select(restored_end))
+            .clamp(restored_end, plan.target_end);
         if plan.restores_mark() {
             let (Some(Mark::Slot(slot)), Some(saved)) = (mark, saved) else {
                 return Err("a V4.1 ancestor restore needs its arena mark and metadata".into());
@@ -377,7 +401,7 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
             // The forked rows through the snapshot's frontier are initialized in the bound pages.
             // Tail copies of forked units were enqueued on the prefix stream; restores below read
             // the pages only through later kernels on the same stream or after its drain.
-            let continuation = (plan.target_end - plan.snapshot_end >= 128).then_some(plan.target_end as u64);
+            let continuation = (segment_end - plan.snapshot_end >= 128).then_some(segment_end as u64);
             let target = self.arena.target(*slot).map_err(boxed)?;
             requests.restore_mark(placement.lease, &saved.request, target, continuation).map_err(boxed)?;
             if continuation.is_none() {
@@ -391,7 +415,7 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
             placement.len = plan.snapshot_end;
         } else {
             requests.restore_encoder_prefix(placement.lease, plan.lag.source_end,
-                plan.lag.replay_start, context.native_tokens).map_err(boxed)?;
+                plan.lag.replay_start, &context.native_tokens[..segment_end]).map_err(boxed)?;
             placement.len = plan.lag.replay_start;
         }
         requests.set_approximate_from(placement.lease, context.approximate_from).map_err(boxed)?;
@@ -593,11 +617,30 @@ impl<'a> V41Cache<'a> {
     /// (its reservation: prompt plus a decode chunk), restore. Pool pressure is
     /// `SourcePoolExhausted`; a restore that fails is a miss.
     #[allow(clippy::too_many_arguments)]
-    pub fn admit<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, mut draft: Option<&mut DraftRuntime<'_, 'a, C>>,
+    pub fn admit<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, draft: Option<&mut DraftRuntime<'_, 'a, C>>,
         lease: CacheLease, draft_id: Option<u64>, prompt: &Prompt, prefill_end: usize, capacity: usize,
         cold: bool) -> Result<Restored> {
+        self.admit_with_target(requests, draft, lease, draft_id, prompt, prefill_end, capacity, cold, None)
+    }
+
+    /// [`Self::admit`] with an optional segment-target planner (`first_target(restored_source_end)`)
+    /// so restored requests whose prompt has an intermediate snapshot point stop their initial
+    /// CED encoder/replay phase at that point instead of the end of the whole prompt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_target<C: DraftChain<'a>>(
+        &mut self,
+        requests: &mut Requests<'a>,
+        mut draft: Option<&mut DraftRuntime<'_, 'a, C>>,
+        lease: CacheLease,
+        draft_id: Option<u64>,
+        prompt: &Prompt,
+        prefill_end: usize,
+        capacity: usize,
+        cold: bool,
+        first_target: Option<&dyn Fn(usize) -> usize>,
+    ) -> Result<Restored> {
         self.reclaim(requests, draft.as_deref_mut())?;
-        let family = V41Prefix::new(requests, draft, &self.arenas);
+        let family = V41Prefix::with_first_target(requests, draft, &self.arenas, first_target);
         let build = |units: Vec<u32>| V41Placement { units, lease, draft: draft_id, len: 0, plan: None };
         let cold = cold || !self.cache.enabled();
         let admitted = prompt.admit_prefix(&mut self.cache, &family, prefill_end, capacity, cold, None, build);
@@ -643,6 +686,29 @@ impl<'a> V41Cache<'a> {
     pub fn room(&self) -> cuteafd_engine::reserve::Room { self.cache.target_room() }
     /// No capture is still queued (its units return as an evictable snapshot when it lands).
     pub fn settled(&self) -> bool { self.cache.settled() }
+
+    /// Retain an intermediate prompt snapshot point (`After::default()`, no logits payload)
+    /// of `lease` at its committed `CachePhase::Full` frontier (synchronously).
+    #[allow(clippy::too_many_arguments)]
+    pub fn retain_point<C: DraftChain<'a>>(
+        &mut self,
+        requests: &mut Requests<'a>,
+        draft: Option<&mut DraftRuntime<'_, 'a, C>>,
+        keys: &[u32],
+        media: &[MediaSpan],
+        lease: CacheLease,
+        draft_id: Option<u64>,
+    ) -> Result<bool> {
+        if !self.cache.enabled() { return Ok(false); }
+        let end = requests.cache().committed_end(lease)? as usize;
+        ensure!(end > 0 && end <= keys.len(), "retained token frontier differs");
+        let units = requests.units(lease)?.to_vec();
+        let placement = V41Placement { units, lease, draft: draft_id, len: end, plan: None };
+        let family = V41Prefix::new(requests, draft, &self.arenas);
+        family.prefix_result(self.cache.capture_media(
+            &family, SnapshotKind::Prompt, &keys[..end], media, &placement, After::default(),
+        ))
+    }
 
     /// Retain a snapshot of `lease` at its committed frontier (synchronously).
     #[allow(clippy::too_many_arguments)]
@@ -1016,5 +1082,144 @@ mod tests {
         };
         let text = serde_json::to_string(&meta).unwrap();
         assert_eq!(serde_json::from_str::<V41Meta>(&text).unwrap(), meta);
+    }
+
+    #[test]
+    fn intermediate_point_capture_continue_encoder_and_target_restore_preserve_v41_invariants() -> Result<()> {
+        use crate::families::deepseek_v41::v41_backbone_cache::CacheStage;
+        use crate::families::deepseek_v41::v41_dspark_cache::DsparkWindow;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::{EngramPipeline, EngramStagingShape};
+
+        let fixture = Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 1 << 30)?;
+        fixture.immediate_copies(&lib)?;
+
+        let home = super::super::exl3_start_tests::engram_snapshot()?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(home.path())?;
+        let map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
+        // SAFETY: the fixture snapshot remains immutable and outlives requests and the pipeline.
+        let pipeline = unsafe {
+            EngramPipeline::new(
+                &lib,
+                &catalog,
+                map,
+                EngramStagingShape::new(80, 2, 1)?,
+                cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0),
+            )?
+        };
+        let mut requests = Requests::new(&lib, pipeline, 2, [8, 8, 8, 16], usize::MAX)?;
+        requests.use_engine_pages()?;
+        let arenas = Arenas::new(Device { library: &lib, id: 0 }, None, 4)?;
+        let config = PrefixConfig { entries: 4, mark_slots: 4, keep_logits: true, min_tokens: 64 };
+        let mut cache = V41Cache::new(arenas, config, None, layout(8, false))?;
+
+        // Seed a committed odd frontier (`end = 513`, exercising ratio-2 compressor carry).
+        let lease0 = requests.admit(0, 1)?;
+        let family = V41Prefix::new(&mut requests, None::<&mut DraftRuntime>, &cache.arenas);
+        let placed = cache.cache.admit_cold(&family, 1024, 1024, |units| {
+            V41Placement { units, lease: lease0, draft: None, len: 0, plan: None }
+        })?.placement;
+        family.bind_units(&placed, 513)?;
+        let mark = RequestMark {
+            backbone: BackboneMark { end: 513, windows: vec![(385, 513); 40] },
+            engram_position: 513,
+            engram_recent: vec![Some(510), Some(511), Some(512)],
+        };
+        requests.restore_mark(lease0, &mark, cache.arenas.target(MarkSlot(0))?, None)?;
+        assert_eq!(requests.cache().stage(lease0)?, CacheStage::Full);
+
+        // Capture an intermediate snapshot point at 513 (`After::default()`).
+        let tokens: Vec<u32> = (0..1536).collect();
+        assert!(cache.retain_point(
+            &mut requests,
+            None::<&mut DraftRuntime>,
+            &tokens[..513],
+            &[],
+            lease0,
+            None,
+        )?);
+
+        // `continue_encoder` rejects suffixes < 128 tokens, and transitions cleanly for >= 128.
+        assert!(requests.continue_encoder(lease0, 513 + 127).is_err());
+        assert_eq!(requests.cache().stage(lease0)?, CacheStage::Full);
+        requests.continue_encoder(lease0, 513 + 128)?;
+        assert_eq!(requests.cache().stage(lease0)?, CacheStage::Encoder);
+        assert_eq!(requests.cache().committed_end(lease0)?, 513);
+        assert_eq!(requests.engram_lookback(lease0)?.0, 513);
+
+        // Restore the retained 513 snapshot for a 1536-token prompt whose first intermediate point
+        // is at 563 (50 tokens away, < 128): `admit_with_target` MUST restore `CacheStage::Full`
+        // (not `Encoder`), because 50 tokens cannot run a 128-row CED decoder replay!
+        let (job, _rx) = crate::shared::qwen::scheduler::testing::native_request("", 16);
+        let prompt = Prompt {
+            job,
+            tokens: tokens.clone(),
+            keys: media_keys(&tokens, &[])?,
+        };
+        let lease1 = requests.admit(1, 2)?;
+        let near_cut = |restored_end: usize| if restored_end < 563 { 563 } else { 1536 };
+        let restored_near = cache.admit_with_target(
+            &mut requests,
+            None::<&mut DraftRuntime>,
+            lease1,
+            None,
+            &prompt,
+            1536,
+            1536,
+            false,
+            Some(&near_cut),
+        )?;
+        assert_eq!(restored_near.cached, 513);
+        assert_eq!(requests.cache().stage(lease1)?, CacheStage::Full);
+        requests.release(lease1)?;
+        cache.reclaim(&mut requests, None::<&mut DraftRuntime>)?;
+
+        // Restore the same 513 snapshot when the first intermediate point is 1024 (>= 128 away):
+        // `admit_with_target` selects `CacheStage::Encoder` targeting 1024 (not 1536).
+        let lease2 = requests.admit(1, 3)?;
+        let far_cut = |restored_end: usize| if restored_end < 1024 { 1024 } else { 1536 };
+        let restored_far = cache.admit_with_target(
+            &mut requests,
+            None::<&mut DraftRuntime>,
+            lease2,
+            None,
+            &prompt,
+            1536,
+            1536,
+            false,
+            Some(&far_cut),
+        )?;
+        assert_eq!(restored_far.cached, 513);
+        assert_eq!(requests.cache().stage(lease2)?, CacheStage::Encoder);
+        requests.release(lease2)?;
+        requests.release(lease0)?;
+        cache.reclaim(&mut requests, None::<&mut DraftRuntime>)?;
+
+        // Verify `DsparkWindow::reset_unseeded` clears committed ring state so a later 128-row
+        // decoder replay tail seed passes `validate_write`.
+        let mut dspark = DsparkWindow::new(&lib, 1, 128, usize::MAX)?;
+        let dlease = dspark.begin_request(0, 7)?;
+        let saved_ring = Allocation::new(
+            Device { library: &lib, id: 0 },
+            cuteafd_ffi::V41DsparkCache::SLOT_BYTES,
+            crate::shared::memory::TEST,
+        )?;
+        dspark.restore_ring(dlease, 513, saved_ring.buffer)?;
+        assert_eq!(dspark.committed_end(dlease)?, Some(513));
+        // Without reset, a non-contiguous 128-row tail seed at 1024 - 128 = 896 is refused.
+        let tail_chunk = crate::families::deepseek_v41::v41_dspark_cache::WindowChunk {
+            lease: dlease,
+            position: 896,
+            source_row: 0,
+            tokens: 128,
+        };
+        assert!(dspark.validate_write(&[tail_chunk], 128).is_err());
+        dspark.reset_unseeded(dlease)?;
+        assert_eq!(dspark.committed_end(dlease)?, None);
+        dspark.validate_write(&[tail_chunk], 128)?;
+        dspark.release(dlease)?;
+        Ok(())
     }
 }

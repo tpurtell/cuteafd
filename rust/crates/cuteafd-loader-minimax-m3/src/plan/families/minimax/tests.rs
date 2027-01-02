@@ -1,5 +1,7 @@
 use super::*;
-use cuteafd_loader_plan::{plan, plan::testing, plan::PlanOptions};
+use cuteafd_loader_plan::plan::testing;
+#[cfg(test)]
+use cuteafd_loader_plan::{plan, plan::PlanOptions};
 
 /// Pool facts from the family's real MSA page geometry (the planner's
 /// `cache_geometry` arithmetic): two KV planes plus one index record per
@@ -982,7 +984,7 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
 #[test]
 fn shared_recipe_supports_layouts_and_measured_baselines_without_replanning() {
     use crate::placement::families::minimax_m3 as shared;
-    use cuteafd_loader_placement::{placement::planner::Baseline, placement::planner::Operation, placement::planner::Phase};
+    use cuteafd_loader_placement::placement::planner::Operation;
     use cuteafd_loader_placement::{placement::ExpertHome, placement::Onboard};
     for (gpus, ranks) in (2..=8).map(|ranks| (1, ranks)).chain([(2, 4), (2, 6)]) {
         let inputs = recipe_inputs(gpus, ranks);

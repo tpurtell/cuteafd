@@ -601,8 +601,115 @@ fn reserve_round<'a, C: DraftChain<'a>>(reserve: &mut KvReserve, requests: &mut 
     ledger.error.map_or(Ok(()), Err)
 }
 
+/// DeepSeek V4.1 chat-template message-start control tokens (verified against official V4.1
+/// tokenizers: `<｜System｜>` = 128799, `<｜User｜>` = 128803, `<｜Assistant｜>` = 128804,
+/// `<｜latest_reminder｜>` = 128828).
+pub(super) const V41_MESSAGE_STARTS: [&str; 4] = [
+    "<｜System｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜latest_reminder｜>",
+];
+
+/// Load V4.1 message-start and user-header token IDs from `snapshot`.
+/// `shared_by_default` stays `false` until hardware qualification (`#1389`).
+pub(super) fn load_message_starts(
+    snapshot: &std::path::Path,
+) -> Result<crate::shared::prefix::MessageStarts> {
+    crate::shared::prefix::MessageStarts::load(
+        snapshot,
+        &V41_MESSAGE_STARTS,
+        Some(crate::shared::prefix::DEEPSEEK_USER),
+        false,
+    )
+}
+
+/// One planned prefill segment ending at an exclusive token frontier `<= prompt_mark`.
+/// Intermediate segments (`end < prompt_mark`) stop in `CachePhase::Full`, optionally capture
+/// a `SnapshotKind::Prompt` snapshot (`After::default()`), and transition to the next segment
+/// via `continue_encoder` (`>= 128` remaining tokens) or `CachePhase::Full` continuation (`< 128`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct V41Segment {
+    pub end: usize,
+    pub capture: bool,
+}
+
+/// Plan V4.1 prefill segments for `prompt[..prefill_end]` starting from committed source
+/// frontier `committed_end` (with restored replay/exact prefix length `cached <= committed_end`).
+///
+/// With `PREFIX_POINT_BOUNDARIES=0` (or unset, since `shared_by_default` is `false`) and
+/// `prefix_point_gap == 0`, returns a single segment `[V41Segment { end: prefill_end, .. }]`
+/// so prefill chunking, packing, and snapshot capture are unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_segments(
+    prefix: &crate::shared::prefix::PrefixArgs,
+    starts: &crate::shared::prefix::MessageStarts,
+    prompt: &Prompt,
+    prefill_end: usize,
+    committed_end: usize,
+    cached: usize,
+    chunk_rows: usize,
+    cache_enabled: bool,
+    minimum: Option<usize>,
+) -> Vec<V41Segment> {
+    let final_capture = retain_prompt(prompt, cached, prefill_end, minimum);
+    if committed_end >= prefill_end
+        || super::scoring_frontier(&prompt.job.probe, prompt.tokens.len()).is_some()
+        || prompt.job.probe.as_ref().is_some_and(|p| !p.spec.cold_steps.is_empty())
+    {
+        return vec![V41Segment { end: prefill_end, capture: final_capture }];
+    }
+    let tokens = &prompt.tokens[..prefill_end];
+    let media = prompt.keys.spans();
+    let cold_probe = crate::shared::probe::cold(&prompt.job.probe);
+    let mut intermediate: Vec<usize> = if cache_enabled {
+        let plan = prefix.plan(
+            starts,
+            tokens,
+            committed_end,
+            |_| chunk_rows.max(1),
+            Some(0),
+            media,
+        );
+        plan.points
+            .into_iter()
+            .map(|(_, point)| point)
+            .filter(|&point| point > committed_end && point < prefill_end)
+            .collect()
+    } else {
+        prefix
+            .shared_start(tokens, starts)
+            .filter(|&at| {
+                prefix.prefix_points_per_request > 0
+                    && at
+                        >= prefix
+                            .prefix_cache_min_tokens
+                            .max(cuteafd_engine::prefix::SHARED_START_MIN_TOKENS)
+                    && at > committed_end
+                    && at < prefill_end
+                    && cuteafd_engine::media::round_frontier(at, media) == at
+            })
+            .into_iter()
+            .collect()
+    };
+    intermediate.sort_unstable();
+    intermediate.dedup();
+    let mut segments: Vec<V41Segment> = intermediate
+        .into_iter()
+        .map(|end| V41Segment {
+            end,
+            capture: cache_enabled && !cold_probe,
+        })
+        .collect();
+    segments.push(V41Segment {
+        end: prefill_end,
+        capture: final_capture,
+    });
+    segments
+}
+
 type PackedAdmission = (Prompt, u64, CacheLease, usize,
-    Option<(usize, Option<RetainedScores>)>, (Instant, Instant));
+    Option<(usize, Option<RetainedScores>)>, (Instant, Instant), Vec<V41Segment>);
 
 fn native_coordinator_exact_cap(manifest: &serde_json::Value) -> Result<usize> {
     use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::*};
@@ -669,17 +776,70 @@ fn pending_prefix_hit(prompt: &[u32], earlier: &[u32]) -> bool {
     !earlier.is_empty() && prompt.starts_with(earlier)
 }
 
+#[derive(Clone, Copy)]
+struct PrefixDonor<'a> {
+    prompt: &'a Prompt,
+    /// Remaining planned segments (`None` falls back to whole `prompt_mark` when `retain_prompt` holds).
+    segments: Option<&'a [V41Segment]>,
+}
+
+impl<'a> From<&'a Prompt> for PrefixDonor<'a> {
+    fn from(prompt: &'a Prompt) -> Self {
+        Self { prompt, segments: None }
+    }
+}
+
+impl<'a> From<(&'a Prompt, &'a [V41Segment])> for PrefixDonor<'a> {
+    fn from((prompt, segments): (&'a Prompt, &'a [V41Segment])) -> Self {
+        Self { prompt, segments: Some(segments) }
+    }
+}
+
+/// Defer text only behind another text prompt that will publish a snapshot covering a prefix
+/// of `prepared` deeper than `existing_resume`.
+/// The shared prompt retains span identities after encode jobs are dropped.
+fn prefix_deferred_with_resume<'a, D: Into<PrefixDonor<'a>>>(
+    prepared: &Prompt,
+    earlier: impl Iterator<Item = D>,
+    existing_resume: usize,
+    minimum: Option<usize>,
+) -> bool {
+    if minimum.is_none()
+        || !prepared.keys.spans().is_empty()
+        || crate::shared::probe::cold(&prepared.job.probe)
+    {
+        return false;
+    }
+    let target = &prepared.tokens[..prompt_mark(prepared, minimum)];
+    earlier.into_iter().any(|donor| {
+        let donor = donor.into();
+        if !donor.prompt.keys.spans().is_empty() {
+            return false;
+        }
+        if let Some(segments) = donor.segments {
+            segments.iter().any(|seg| {
+                seg.capture
+                    && seg.end > existing_resume
+                    && seg.end <= donor.prompt.tokens.len()
+                    && pending_prefix_hit(target, &donor.prompt.tokens[..seg.end])
+            })
+        } else {
+            let end = prompt_mark(donor.prompt, minimum);
+            end > existing_resume
+                && retain_prompt(donor.prompt, 0, end, minimum)
+                && pending_prefix_hit(target, &donor.prompt.tokens[..end])
+        }
+    })
+}
+
 /// Defer text only behind another text prompt that will publish a snapshot.
 /// The shared prompt retains span identities after encode jobs are dropped.
-fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a Prompt>, minimum: Option<usize>) -> bool {
-    if minimum.is_none() { return false; }
-    let target = &prepared.tokens[..prompt_mark(prepared, minimum)];
-    prepared.keys.spans().is_empty() && !crate::shared::probe::cold(&prepared.job.probe)
-        && earlier.any(|earlier| {
-            let end = prompt_mark(earlier, minimum);
-            earlier.keys.spans().is_empty() && retain_prompt(earlier, 0, end, minimum)
-                && pending_prefix_hit(target, &earlier.tokens[..end])
-        })
+fn prefix_deferred<'a, D: Into<PrefixDonor<'a>>>(
+    prepared: &Prompt,
+    earlier: impl Iterator<Item = D>,
+    minimum: Option<usize>,
+) -> bool {
+    prefix_deferred_with_resume(prepared, earlier, 0, minimum)
 }
 
 /// Every `prefix_waiters` entry is blocked on an in-flight donor. Waking the
@@ -688,17 +848,29 @@ fn prefix_deferred<'a>(prepared: &Prompt, mut earlier: impl Iterator<Item = &'a 
 /// re-runs admission, pops the waiter, sees the donor still in `prefills`,
 /// pushes it back and re-enters the round — tens of thousands of times until
 /// the donor's decode debt drains.
-fn prefix_waiters_blocked(waiters: &std::collections::VecDeque<admission::Prepared>,
-    donors: &[&Prompt], minimum: Option<usize>) -> bool {
-    !waiters.is_empty() && waiters.iter().all(|waiter| prefix_deferred(&waiter.request, donors.iter().copied(), minimum))
+fn prefix_waiters_blocked<'a, D: Copy + Into<PrefixDonor<'a>>>(
+    waiters: &std::collections::VecDeque<admission::Prepared>,
+    donors: &[D],
+    minimum: Option<usize>,
+) -> bool {
+    !waiters.is_empty()
+        && waiters
+            .iter()
+            .all(|waiter| prefix_deferred(&waiter.request, donors.iter().copied(), minimum))
 }
 
 /// The `Wake`'s host-side pending flag: an image backlog with a free encoder
 /// slot, or a `prefix_waiter` that is admissible now. A waiter blocked on a
 /// donor still in `prefills` is NOT pending: it must not stop lane 0 at round 0.
-fn host_pending(media_full: bool, media_backlog: bool,
-    waiters: &std::collections::VecDeque<admission::Prepared>, donors: &[&Prompt], minimum: Option<usize>) -> bool {
-    (!media_full && media_backlog) || (!waiters.is_empty() && !prefix_waiters_blocked(waiters, donors, minimum))
+fn host_pending<'a, D: Copy + Into<PrefixDonor<'a>>>(
+    media_full: bool,
+    media_backlog: bool,
+    waiters: &std::collections::VecDeque<admission::Prepared>,
+    donors: &[D],
+    minimum: Option<usize>,
+) -> bool {
+    (!media_full && media_backlog)
+        || (!waiters.is_empty() && !prefix_waiters_blocked(waiters, donors, minimum))
 }
 
 fn prompt_minimum(prefixes: &PrefixCache<'_>) -> Option<usize> {
@@ -936,6 +1108,18 @@ pub(super) struct Waiting<'a> {
     packed: Option<Result<RetainedScores>>,
     /// Its KV reservation's bounds; it joins the running requests with them.
     reserve: Lease,
+    /// Planned prefill segments (`segments.last()` ends at `prompt_mark`).
+    segments: Vec<V41Segment>,
+    /// Next uncompleted segment index in `segments`.
+    segment_index: usize,
+}
+impl Waiting<'_> {
+    fn as_donor(&self) -> PrefixDonor<'_> {
+        PrefixDonor {
+            prompt: &self.prepared,
+            segments: Some(&self.segments[self.segment_index..]),
+        }
+    }
 }
 type QueuedPrompt<'a, S> = slot_prefill::Queued<Waiting<'a>, super::prefill_target::V41Prefill<S>>;
 
@@ -968,6 +1152,47 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> Round<'_, 'w, 'a, P> {
     fn release(&mut self, lease: CacheLease, id: u64) {
         round_failure::release_admission(&mut *self.requests, self.draft.as_deref_mut(), lease, id);
     }
+
+    /// Capture an intermediate segment's snapshot (`CachePhase::Full` boundary) and prepare
+    /// the request for the following segment (`continue_encoder` + draft reset when the next
+    /// segment covers a full 128-row decoder window, else `CachePhase::Full` continuation).
+    fn finish_intermediate_segment(
+        &mut self,
+        waiting: &mut Waiting<'a>,
+        seg: V41Segment,
+        next_end: usize,
+    ) -> Result<()> {
+        if seg.capture {
+            let Prompt { job, keys: image_keys, .. } = &waiting.prepared;
+            self.prefixes.capture_session(job.usage.as_ref().map(|u| u.session_id().to_owned()));
+            let draft_request = draft_id(&self.draft, waiting.id);
+            if let Err(error) = self.prefixes.retain_point(
+                self.requests,
+                self.draft.as_deref_mut(),
+                &image_keys.tokens()[..seg.end],
+                image_keys.spans(),
+                waiting.lease,
+                draft_request,
+            ) {
+                if error.is::<lanes::UnprovenDrain>() {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    point = seg.end,
+                    %error,
+                    "intermediate prompt prefix point was not retained"
+                );
+            }
+        }
+        waiting.segment_index += 1;
+        if next_end - seg.end >= 128 {
+            self.requests.continue_encoder(waiting.lease, next_end as u64)?;
+            if let Some(draft) = self.draft.as_deref_mut() {
+                draft.reset_for_encoder(waiting.id)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host<Waiting<'a>, super::prefill_target::V41Prefill<P::Suffix>>
@@ -975,41 +1200,94 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host<Waiting<'a>, super::pr
     type Output = RetainedScores;
     fn run(&mut self, waiting: &mut Waiting<'a>, cursor: &mut super::prefill_target::V41Prefill<P::Suffix>, tail: bool)
         -> Result<Option<RetainedScores>> {
-        let Waiting { prepared, lease, cached, hit_scores, .. } = waiting;
-        let end = if tail { prepared.tokens.len() } else { prompt_mark(prepared, prompt_minimum(self.prefixes)) };
-        let (job, prompt, lease) = (&prepared.job, &prepared.tokens[..end], *lease);
+        if tail {
+            let end = waiting.prepared.tokens.len();
+            let (job, prompt, lease) = (&waiting.prepared.job, &waiting.prepared.tokens[..end], waiting.lease);
+            for (_, transport) in self.prefill.slots.iter_mut() { P::begin_request(transport)?; }
+            let prefixes = &mut *self.prefixes;
+            let mut hold = || prefixes.prefill_hold();
+            if self.whole || job.probe.as_ref().is_some_and(|probe| !probe.spec.cold_steps.is_empty()) {
+                ensure!(cursor.at_start(), "a whole prefill resumed mid-prompt");
+                return super::prefill(self.lib, self.runtime, self.requests, &mut *self.prefill,
+                    Some((&mut *self.first, &mut *self.first_transport)), lease, prompt,
+                    super::PrefillShape::from_args(self.args), job, self.draft.as_deref_mut(), &mut hold,
+                    Some(self.turn)).map(Some);
+            }
+            let shape = super::PrefillShape::from_args(self.args);
+            let mut step = super::prefill_target::V41PrefillStep { lib: self.lib, runtime: self.runtime,
+                requests: &mut *self.requests, lease, tokens: prompt, chunk_rows: shape.rows, waves: shape.waves,
+                prefill: &mut *self.prefill, job, draft: self.draft.as_deref_mut(), hold: &mut hold,
+                times: &mut *self.times, interleaved: true, last_inline_replay: None, turn: Some(self.turn) };
+            return queue::advance(&mut step, cursor, false);
+        }
         // `slot_prefill::chunk` already answered a stored packed result and a client
         // that left; this prompt's next call runs now.
-        let first_call = cursor.at_start();
+        let first_call = cursor.at_start() && waiting.segment_index == 0;
+        let score_end = prompt_mark(&waiting.prepared, prompt_minimum(self.prefixes));
         // A scoring probe scores before anything else (it never packs) and
         // always ends its request (`ScoringDone`).
-        if let Some(from) = super::scoring_frontier(&job.probe, prompt.len()).filter(|_| first_call) {
+        if let Some(from) = super::scoring_frontier(&waiting.prepared.job.probe, score_end).filter(|_| first_call) {
             for (_, transport) in self.prefill.slots.iter_mut() { P::begin_request(transport)?; }
             let prefixes = &mut *self.prefixes;
             super::score(self.lib, self.runtime, self.requests, (&mut *self.first, &mut *self.first_transport),
-                &mut *self.prefill, lease, prompt, from, hit_scores.take(), super::PrefillShape::from_args(self.args), job,
+                &mut *self.prefill, waiting.lease, &waiting.prepared.tokens[..score_end], from,
+                waiting.hit_scores.take(), super::PrefillShape::from_args(self.args), &waiting.prepared.job,
                 self.draft.as_deref_mut(), &mut || prefixes.prefill_hold(), Some(self.turn))?;
         }
+        let seg = waiting.segments[waiting.segment_index];
         for (_, transport) in self.prefill.slots.iter_mut() { P::begin_request(transport)?; }
-        if *cached == prompt.len() {
-            return hit_scores.take().context("exact prefix has no logits").map(Some);
+        if waiting.cached == seg.end && waiting.segment_index + 1 == waiting.segments.len() {
+            return waiting.hit_scores.take().context("exact prefix has no logits").map(Some);
         }
-        let prefixes = &mut *self.prefixes;
-        let mut hold = || prefixes.prefill_hold();
         // Cold-step probes keep their whole decode-shaped replay in one chunk.
-        if self.whole || job.probe.as_ref().is_some_and(|probe| !probe.spec.cold_steps.is_empty()) {
-            ensure!(first_call, "a whole prefill resumed mid-prompt");
-            return super::prefill(self.lib, self.runtime, self.requests, &mut *self.prefill,
-                Some((&mut *self.first, &mut *self.first_transport)), lease, prompt,
-                super::PrefillShape::from_args(self.args), job, self.draft.as_deref_mut(), &mut hold,
-                Some(self.turn)).map(Some);
+        let whole_mode = self.whole
+            || waiting.prepared.job.probe.as_ref().is_some_and(|probe| !probe.spec.cold_steps.is_empty());
+        if whole_mode {
+            ensure!(cursor.at_start(), "a whole prefill resumed mid-prompt");
+            loop {
+                let seg = waiting.segments[waiting.segment_index];
+                let scores = {
+                    let prefixes = &mut *self.prefixes;
+                    let mut hold = || prefixes.prefill_hold();
+                    super::prefill(
+                        self.lib, self.runtime, self.requests, &mut *self.prefill,
+                        Some((&mut *self.first, &mut *self.first_transport)), waiting.lease,
+                        &waiting.prepared.tokens[..seg.end],
+                        super::PrefillShape::from_args(self.args), &waiting.prepared.job,
+                        self.draft.as_deref_mut(), &mut hold, Some(self.turn),
+                    )?
+                };
+                if waiting.segment_index + 1 == waiting.segments.len() {
+                    return Ok(Some(scores));
+                }
+                let next_end = waiting.segments[waiting.segment_index + 1].end;
+                self.finish_intermediate_segment(waiting, seg, next_end)?;
+                ensure!(!waiting.prepared.job.events.is_closed(), super::ClientGone);
+                for (_, transport) in self.prefill.slots.iter_mut() { P::begin_request(transport)?; }
+            }
         }
         let shape = super::PrefillShape::from_args(self.args);
-        let mut step = super::prefill_target::V41PrefillStep { lib: self.lib, runtime: self.runtime,
-            requests: &mut *self.requests, lease, tokens: prompt, chunk_rows: shape.rows, waves: shape.waves,
-            prefill: &mut *self.prefill, job, draft: self.draft.as_deref_mut(), hold: &mut hold,
-            times: &mut *self.times, interleaved: true, last_inline_replay: None, turn: Some(self.turn) };
-        queue::advance(&mut step, cursor, false)
+        let outcome = {
+            let prefixes = &mut *self.prefixes;
+            let mut hold = || prefixes.prefill_hold();
+            let mut step = super::prefill_target::V41PrefillStep {
+                lib: self.lib, runtime: self.runtime,
+                requests: &mut *self.requests, lease: waiting.lease,
+                tokens: &waiting.prepared.tokens[..seg.end], chunk_rows: shape.rows, waves: shape.waves,
+                prefill: &mut *self.prefill, job: &waiting.prepared.job, draft: self.draft.as_deref_mut(),
+                hold: &mut hold, times: &mut *self.times, interleaved: true,
+                last_inline_replay: None, turn: Some(self.turn),
+            };
+            queue::advance(&mut step, cursor, false)?
+        };
+        let Some(scores) = outcome else { return Ok(None); };
+        if waiting.segment_index + 1 == waiting.segments.len() {
+            return Ok(Some(scores));
+        }
+        let next_end = waiting.segments[waiting.segment_index + 1].end;
+        *cursor = super::prefill_target::V41Prefill::new();
+        self.finish_intermediate_segment(waiting, seg, next_end)?;
+        Ok(None)
     }
 
     fn finish_prefill(&mut self, waiting: &mut Waiting<'a>, scores: &RetainedScores) -> Result<slot_prefill::AfterMark> {
@@ -1033,7 +1311,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host<Waiting<'a>, super::pr
     }
 
     fn admit(&mut self, slot: usize, waiting: Waiting<'a>, scores: RetainedScores) -> Result<()> {
-        let Waiting { prepared, id, lease, cached, ticket, mut constraint, decoder, reserve, .. } = waiting;
+        let Waiting { prepared, id, lease, cached, ticket, mut constraint, decoder, reserve, segments, segment_index, .. } = waiting;
         let Prompt { job, tokens: prompt, .. } = &prepared;
         let events = job.events.clone();
         let result = (|| -> Result<(u32, Option<RetainedScores>)> {
@@ -1053,7 +1331,8 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host<Waiting<'a>, super::pr
                 let reset = round_failure::needs_reset(&error);
                 slot_prefill::Host::<_, super::prefill_target::V41Prefill<P::Suffix>>::fail(self,
                     Waiting { prepared, id, lease,
-                        cached, hit_scores: None, ticket, constraint, decoder, packed: None, reserve }, error)?;
+                        cached, hit_scores: None, ticket, constraint, decoder, packed: None, reserve,
+                        segments, segment_index }, error)?;
                 return if reset { self.reset_links() } else { Ok(()) };
             }
         };
@@ -1134,9 +1413,11 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
     args: &crate::cli::NativeServeArgs, draft: Option<&mut DraftRuntime<'w, 'a, P::Chain>>,
     prefixes: &mut PrefixCache<'a>, whole: bool,
     turn: &crate::shared::gpu_turn::SchedulerMedia<'_>) -> Result<()> {
-    // The untouched prompts, in queue order (with share 0, the admission wave).
+    // The untouched single-segment prompts, in queue order (with share 0, the admission wave).
+    // Prompts with intermediate snapshot cuts (`segments.len() > 1`) skip whole-prompt packing
+    // so they stop and capture cleanly at each planned boundary.
     let fresh = |entry: &QueuedPrompt<'a, P::Suffix>| entry.cursor.at_start()
-        && entry.request().is_some_and(|w| w.packed.is_none());
+        && entry.request().is_some_and(|w| w.packed.is_none() && w.segment_index == 0 && w.segments.len() == 1);
     let members: Vec<PackMember<'_>> = waiting.iter().filter(|entry| fresh(entry)).map(|entry| {
         let w = entry.request().expect("queued prompts hold their request");
         (&w.prepared, w.lease, w.cached > 0)
@@ -1198,6 +1479,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let _stall_watch = stall::spawn();
     let mut active: Vec<Option<Active<'a>>> = (0..args.concurrency).map(|_| None).collect();
     let mut compiler = crate::shared::constraints::Compiler::new(lib, args.snapshot.join("tokenizer.json"), VOCAB);
+    let message_starts = load_message_starts(&args.snapshot)?;
     let mut id = 0u64;
     let mut closed = false;
     let minimum = prompt_minimum(&prefixes);
@@ -1317,7 +1599,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 || kv_waiter.poll(0, requests.release_epoch(), busy_slots > 0,
                     |prepared| prepared.request.job.events.is_closed()),
                 (!media.full()).then_some(&mut media.backlog)) else { break };
-            let (prepared, id, lease, slot, hit, restore) = match next {
+            let (prepared, id, lease, slot, hit, restore, segments) = match next {
             slot_admission::Next::Resume(leased) => {
                 tracing::info!(request_id=leased.id, encoder_ms=leased.started.elapsed().as_secs_f64()*1000.0,
                     "native asynchronous vision preparation");
@@ -1378,12 +1660,31 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 }
             };
             if prepared.request.job.events.is_closed() { continue; }
-            // An earlier member (this wave or still prefilling) will publish its
-            // prompt snapshot once prefilled. Defer before leasing, while unrelated
-            // queued prompts still pack.
-            if prefix_deferred(&prepared.request, admitted.iter().map(|(earlier, ..)| earlier)
-                    .chain(prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| &waiting.prepared)), minimum) {
+            // An earlier member (this wave or still prefilling) will publish a
+            // prompt snapshot (shared start, boundary, or prompt end) deeper than
+            // what is already cached. Defer before leasing, while unrelated queued
+            // prompts still pack.
+            let target_end = prompt_mark(&prepared.request, minimum);
+            let existing_resume = if prefixes.engine().enabled() {
+                prefixes.engine().peek_media(
+                    &prepared.request.keys.tokens()[..target_end],
+                    prepared.request.keys.spans(),
+                    true,
+                )
+            } else {
+                0
+            };
+            if prefix_deferred_with_resume(
+                &prepared.request,
+                admitted
+                    .iter()
+                    .map(|(earlier, _, _, _, _, _, segments)| {
+                        PrefixDonor::from((earlier, segments.as_slice()))
+                    })
+                    .chain(prefills.iter().filter_map(|queued| queued.request()).map(Waiting::as_donor)),
+                existing_resume,
+                minimum,
+            ) {
                 wave.defer(prepared);
                 continue;
             }
@@ -1455,8 +1756,45 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 // remainder needs capacity, but must not extend the CED restore target.
                 let scoring = super::scoring_frontier(&job.probe, prompt.len());
                 let prefill_end = scoring.unwrap_or_else(|| prompt_mark(&prepared.request, minimum));
-                let restored = prefixes.admit(requests, draft.as_deref_mut(), lease, draft_id, &prepared.request,
-                    prefill_end, rows, cold)?;
+                let cache_enabled = prefixes.engine().enabled();
+                let chunk_rows = args.prefill_batch_tokens as usize;
+                let first_target = |restored_end: usize| {
+                    plan_segments(
+                        &args.prefix,
+                        &message_starts,
+                        &prepared.request,
+                        prefill_end,
+                        restored_end,
+                        restored_end,
+                        chunk_rows,
+                        cache_enabled,
+                        minimum,
+                    )[0]
+                    .end
+                };
+                let restored = prefixes.admit_with_target(
+                    requests,
+                    draft.as_deref_mut(),
+                    lease,
+                    draft_id,
+                    &prepared.request,
+                    prefill_end,
+                    rows,
+                    cold,
+                    Some(&first_target),
+                )?;
+                let committed_end = requests.cache().committed_end(lease)? as usize;
+                let segments = plan_segments(
+                    &args.prefix,
+                    &message_starts,
+                    &prepared.request,
+                    prefill_end,
+                    committed_end,
+                    restored.cached,
+                    chunk_rows,
+                    cache_enabled,
+                    minimum,
+                );
                 job.prefix_cache_source.set(restored.cached, restored.source.as_ref().is_some_and(|source| source.host));
                 if let (Some(probe), Some(source)) = (&job.probe, &restored.source) {
                     probe.provenance(serde_json::json!({"prefix_restore": source}));
@@ -1471,9 +1809,9 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     // Encode only when a span from the restored frontier on lacks features.
                     if requests.images(lease)?.needed(source_end, prompt.len())?.is_empty() { prompt.len() } else { source_end }
                 };
-                Ok((hit, restore, resume))
+                Ok((hit, restore, resume, segments))
             })();
-            let (hit, restore, resume) = match lanes::check_drain(lib, admitted) {
+            let (hit, restore, resume, segments) = match lanes::check_drain(lib, admitted) {
                 Ok(value) => value,
                 Err(error) if error.is::<crate::shared::serve::lanes::UnprovenDrain>() => {
                     // Keep the binding and its lease pinned. Notify after both
@@ -1512,25 +1850,24 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             if resume < prepared.tokens.len() {
                 // Encode what the restored frontier still needs; the lease waits.
                 let leased = admission::Leased { prepared, id, lease, slot, hit, restore, resume,
-                    started: Instant::now() };
+                    segments, started: Instant::now() };
                 if let Err((leased, error)) = media.enqueue(leased, request_media, jobs) {
                     leased.fail(error, requests, draft.as_deref_mut());
                 }
                 continue;
             }
-            (prepared, id, lease, slot, hit, restore)
+            (prepared, id, lease, slot, hit, restore, segments)
             }
             };
             held_slots.insert(slot);
             // Its rows depend only on its tokens and restored frontier, both known
             // now: fetch them while it waits behind earlier members, packed or not.
-            let prefill_end = super::scoring_frontier(&prepared.job.probe, prepared.tokens.len())
-                .unwrap_or_else(|| prompt_mark(&prepared, minimum));
-            start_admission_lookahead(requests, lease, &prepared.tokens[..prefill_end], args);
-            admitted.push_back((prepared, id, lease, slot, hit, restore));
+            let first_end = segments[0].end;
+            start_admission_lookahead(requests, lease, &prepared.tokens[..first_end], args);
+            admitted.push_back((prepared, id, lease, slot, hit, restore, segments));
         }
         stall::mark(stall::Phase::Admission, active.iter().flatten().count() + admitted.len());
-        while let Some((prepared, id, lease, slot, hit, restore)) = admitted.pop_front() {
+        while let Some((prepared, id, lease, slot, hit, restore, segments)) = admitted.pop_front() {
             let lane = cuteafd_loader_plan::plan::decode_lanes::assign(loads, lanes);
             let events = prepared.job.events.clone();
             let Prompt { job, tokens: prompt, keys } = prepared;
@@ -1561,7 +1898,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     queued_at: Instant::now(), started: false,
                     request: Some(Waiting { prepared: Prompt { job, tokens: prompt, keys }, id, lease,
                         cached, hit_scores, ticket, constraint, decoder,
-                        packed: None, reserve }) }) }
+                        packed: None, reserve, segments, segment_index: 0 }) }) }
                 Err(error) => {
                     let failure = error.downcast_ref::<crate::shared::serve::RequestFailure>()
                         .map(crate::shared::serve::RequestFailure::retry)
@@ -1652,8 +1989,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             Wake { media_pending: media.len() > 0,
                 media_slots: media.len() + prefills.len(),
                 host_pending: {
-                    let donors: Vec<&Prompt> = prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| &waiting.prepared).collect();
+                    let donors: Vec<PrefixDonor<'_>> = prefills.iter().filter_map(|queued| queued.request())
+                        .map(Waiting::as_donor).collect();
                     host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors, minimum)
                 },
                 retry: kv_waiter.pending().map(|prepared| (&prepared.request.job, requests.release_epoch())),
@@ -3873,8 +4210,9 @@ mod sampling_tests {
         let donor = prepared(&[1, 2]);
         assert!(prefix_waiters_blocked(&waiters, &[&donor.request], Some(1)));
         // The donor left `prefills`: the waiter is admissible and wakes the lanes.
-        assert!(!prefix_waiters_blocked(&waiters, &[], Some(1)));
-        assert!(host_pending(false, false, &waiters, &[], Some(1)));
+        let none: [&Prompt; 0] = [];
+        assert!(!prefix_waiters_blocked(&waiters, &none, Some(1)));
+        assert!(host_pending(false, false, &waiters, &none, Some(1)));
         assert!(Wake { host_pending: true, ..Default::default() }.ready(1, 16, false, 0));
     }
 
@@ -3884,12 +4222,13 @@ mod sampling_tests {
     fn an_unrelated_donor_does_not_block_a_waiter_and_media_backlog_still_wakes() {
         let waiters = std::collections::VecDeque::from([prepared(&[9, 9, 9])]);
         let donor = prepared(&[1, 2]);
+        let none: [&Prompt; 0] = [];
         assert!(!prefix_waiters_blocked(&waiters, &[&donor.request], Some(1)), "no shared prefix: admissible");
         assert!(host_pending(false, false, &waiters, &[&donor.request], Some(1)));
         let empty = std::collections::VecDeque::new();
-        assert!(host_pending(false, true, &empty, &[], Some(1)), "an image backlog still wakes the lanes");
-        assert!(!host_pending(true, true, &empty, &[], Some(1)), "a full encoder does not");
-        assert!(!host_pending(false, false, &empty, &[], Some(1)));
+        assert!(host_pending(false, true, &empty, &none, Some(1)), "an image backlog still wakes the lanes");
+        assert!(!host_pending(true, true, &empty, &none, Some(1)), "a full encoder does not");
+        assert!(!host_pending(false, false, &empty, &none, Some(1)));
     }
 
     #[test]
@@ -5972,5 +6311,375 @@ mod telemetry_tests {
         // The exchange group is published beside it, per rank.
         assert_eq!(idle["exchange"]["expert_prefill_units"]["units_total"].as_array().unwrap().len(),
             cuteafd_core::MAX_SPARK_WORLD);
+    }
+}
+
+#[cfg(test)]
+mod prefix_point_boundaries_tests {
+    use super::*;
+    use clap::Parser;
+    use cuteafd_api::openai::probe::{Probe, ProbeColdStep, ProbeSpec};
+    use cuteafd_engine::prefix::SHARED_START_MIN_TOKENS;
+
+    const SYNTH_SYSTEM: u32 = 4;
+    const SYNTH_USER: u32 = 5;
+    const SYNTH_ASSISTANT: u32 = 6;
+    const SYNTH_LATEST_REMINDER: u32 = 7;
+    const SYNTH_THINK: u32 = 8;
+    const SYNTH_THINK_END: u32 = 9;
+
+    const V41_SYSTEM: u32 = 128_799;
+    const V41_USER: u32 = 128_803;
+    const V41_ASSISTANT: u32 = 128_804;
+    const V41_LATEST_REMINDER: u32 = 128_828;
+
+    fn v41_tokenizer_dir() -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        let added = |id: u32, content: &str| {
+            serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            })
+        };
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                added(0, "<｜begin▁of▁sentence｜>"),
+                added(1, "<｜end▁of▁sentence｜>"),
+                added(SYNTH_SYSTEM, "<｜System｜>"),
+                added(SYNTH_USER, "<｜User｜>"),
+                added(SYNTH_ASSISTANT, "<｜Assistant｜>"),
+                added(SYNTH_LATEST_REMINDER, "<｜latest_reminder｜>"),
+                added(SYNTH_THINK, "<think>"),
+                added(SYNTH_THINK_END, "</think>"),
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<｜begin▁of▁sentence｜>": 0,
+                    "<｜end▁of▁sentence｜>": 1,
+                    "<unk>": 2,
+                    "x": 3
+                },
+                "unk_token": "<unk>",
+            }
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string())?;
+        Ok(dir)
+    }
+
+    fn parse_serve_native(extra: &[&str]) -> std::result::Result<crate::cli::NativeServeArgs, clap::Error> {
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: crate::cli::NativeServeArgs,
+        }
+        let mut argv = vec!["serve-native", "--snapshot", "/unused", "--native-lib", "/unused.so"];
+        argv.extend_from_slice(extra);
+        Wrap::try_parse_from(argv).map(|w| w.args)
+    }
+
+    fn prompt_with(tokens: Vec<u32>, spans: &[cuteafd_core::MediaSpan]) -> Prompt {
+        let (job, _rx) = crate::shared::qwen::scheduler::testing::native_request("", 16);
+        let keys = ImageKeys::new(&tokens, VOCAB as u32, spans).unwrap();
+        Prompt { job, tokens, keys }
+    }
+
+    #[test]
+    fn cli_defaults_off_accepts_auto_and_counts_and_rejects_invalid_values() -> Result<()> {
+        let default_args = parse_serve_native(&[])?;
+        assert_eq!(default_args.prefix.prefix_point_boundaries, None);
+        assert_eq!(default_args.prefix.prefix_point_gap, 0);
+
+        let dir = v41_tokenizer_dir()?;
+        let starts = load_message_starts(dir.path())?;
+        let mut tokens = vec![3u32; 2048];
+        tokens[0] = 0;
+        tokens[1] = SYNTH_SYSTEM;
+        tokens[1200] = SYNTH_USER;
+        tokens[2046] = SYNTH_ASSISTANT;
+        // Default (unset) keeps shared_start OFF until hardware measurement (#1389).
+        assert_eq!(default_args.prefix.shared_start(&tokens, &starts), None);
+
+        let off = parse_serve_native(&["--prefix-point-boundaries", "0"])?;
+        assert_eq!(
+            off.prefix.prefix_point_boundaries,
+            Some(crate::shared::prefix::PointBoundaries::Last(0))
+        );
+        assert_eq!(off.prefix.shared_start(&tokens, &starts), None);
+
+        let auto = parse_serve_native(&["--prefix-point-boundaries", "auto"])?;
+        assert_eq!(
+            auto.prefix.prefix_point_boundaries,
+            Some(crate::shared::prefix::PointBoundaries::Auto)
+        );
+        assert_eq!(auto.prefix.shared_start(&tokens, &starts), Some(1200));
+
+        for (raw, expected_n) in [("1", 1usize), ("2", 2usize)] {
+            let explicit = parse_serve_native(&["--prefix-point-boundaries", raw])?;
+            assert_eq!(
+                explicit.prefix.prefix_point_boundaries,
+                Some(crate::shared::prefix::PointBoundaries::Last(expected_n))
+            );
+            assert_eq!(explicit.prefix.shared_start(&tokens, &starts), Some(1200));
+            assert_eq!(explicit.prefix.points().boundaries, expected_n);
+        }
+
+        for invalid in ["on", "off", "-1", "", "foo"] {
+            assert!(
+                parse_serve_native(&["--prefix-point-boundaries", invalid]).is_err(),
+                "invalid value {invalid:?} must fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn message_starts_resolve_verified_v41_control_tokens() -> Result<()> {
+        let dir = v41_tokenizer_dir()?;
+        assert_eq!(
+            crate::shared::prefix::marker_ids(dir.path(), &V41_MESSAGE_STARTS)?,
+            vec![SYNTH_SYSTEM, SYNTH_USER, SYNTH_ASSISTANT, SYNTH_LATEST_REMINDER]
+        );
+        assert_eq!(
+            crate::shared::prefix::header_ids(dir.path(), crate::shared::prefix::DEEPSEEK_USER)?,
+            vec![SYNTH_USER]
+        );
+        // When the real cached V4.1 checkpoint is available, verify against its exact tokenizer.json too.
+        if let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") {
+            let snaps = std::path::Path::new(&home)
+                .join("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots");
+            if let Ok(mut entries) = std::fs::read_dir(&snaps) {
+                if let Some(Ok(entry)) = entries.next() {
+                    let snapshot = entry.path();
+                    assert_eq!(
+                        crate::shared::prefix::marker_ids(&snapshot, &V41_MESSAGE_STARTS)?,
+                        vec![V41_SYSTEM, V41_USER, V41_ASSISTANT, V41_LATEST_REMINDER]
+                    );
+                    assert_eq!(
+                        crate::shared::prefix::header_ids(&snapshot, crate::shared::prefix::DEEPSEEK_USER)?,
+                        vec![V41_USER]
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_segments_off_is_unchanged_and_auto_or_explicit_cuts_at_v41_boundaries() -> Result<()> {
+        let dir = v41_tokenizer_dir()?;
+        let starts = load_message_starts(dir.path())?;
+        // Multi-turn V4.1 prompt: system (0..1500), first user (1500..2200),
+        // assistant (2200..2600), mid-conversation system/reminder (2600..2800),
+        // second user (2800..3098), generation prompt `<｜Assistant｜><think>` (3098..3100).
+        let mut tokens = vec![3u32; 3100];
+        tokens[0] = 0;
+        tokens[1] = SYNTH_SYSTEM;
+        tokens[1500] = SYNTH_USER;
+        tokens[2200] = SYNTH_ASSISTANT;
+        tokens[2600] = SYNTH_LATEST_REMINDER;
+        tokens[2800] = SYNTH_USER;
+        tokens[3098] = SYNTH_ASSISTANT;
+        tokens[3099] = SYNTH_THINK;
+        let prompt = prompt_with(tokens.clone(), &[]);
+
+        // Default (unset) and explicit 0 produce a single unsegmented prefill.
+        for extra in [&[][..], &["--prefix-point-boundaries", "0"][..]] {
+            let args = parse_serve_native(extra)?;
+            let segs = plan_segments(&args.prefix, &starts, &prompt, 3100, 0, 0, 2752, true, Some(64));
+            assert_eq!(segs, vec![V41Segment { end: 3100, capture: true }], "{extra:?}");
+        }
+
+        // `auto` adds only the shared start before the first `<｜User｜>` (>= 1024).
+        let auto = parse_serve_native(&["--prefix-point-boundaries", "auto"])?;
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 1500, capture: true },
+                V41Segment { end: 3100, capture: true },
+            ]
+        );
+        // Once restored at or past shared_start, no redundant cut is planned.
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &prompt, 3100, 1500, 1500, 2752, true, Some(64)),
+            vec![V41Segment { end: 3100, capture: true }]
+        );
+        // Short system prompt (< SHARED_START_MIN_TOKENS) keeps a single segment.
+        let mut short_sys = vec![3u32; 2000];
+        short_sys[1] = SYNTH_SYSTEM;
+        short_sys[SHARED_START_MIN_TOKENS - 1] = SYNTH_USER;
+        let short_prompt = prompt_with(short_sys, &[]);
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &short_prompt, 2000, 0, 0, 2752, true, Some(64)),
+            vec![V41Segment { end: 2000, capture: true }]
+        );
+
+        // Explicit `1` and `2` keep shared_start plus the last N V4.1 message boundaries.
+        let one = parse_serve_native(&["--prefix-point-boundaries", "1"])?;
+        assert_eq!(
+            plan_segments(&one.prefix, &starts, &prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 1500, capture: true },
+                V41Segment { end: 3098, capture: true },
+                V41Segment { end: 3100, capture: true },
+            ]
+        );
+        let two = parse_serve_native(&["--prefix-point-boundaries", "2"])?;
+        assert_eq!(
+            plan_segments(&two.prefix, &starts, &prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 1500, capture: true },
+                V41Segment { end: 2800, capture: true },
+                V41Segment { end: 3098, capture: true },
+                V41Segment { end: 3100, capture: true },
+            ]
+        );
+
+        // V4.1 unstable-tail (`prompt_mark == len - 1`, before final `<think>`): all intermediate
+        // points stay strictly `< prefill_end` (`3099`).
+        assert_eq!(
+            plan_segments(&one.prefix, &starts, &prompt, 3099, 0, 0, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 1500, capture: true },
+                V41Segment { end: 3098, capture: true },
+                V41Segment { end: 3099, capture: true },
+            ]
+        );
+
+        // Cold probe keeps the exact same segment cuts with capture=false for byte-exact parity.
+        let mut cold_prompt = prompt_with(tokens.clone(), &[]);
+        cold_prompt.job.probe = Some(Probe::new(ProbeSpec { cold: true, ..Default::default() }));
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &cold_prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 1500, capture: false },
+                V41Segment { end: 3100, capture: false },
+            ]
+        );
+        // Cache disabled keeps the shared-start cut with capture=false.
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &prompt, 3100, 0, 0, 2752, false, None),
+            vec![
+                V41Segment { end: 1500, capture: false },
+                V41Segment { end: 3100, capture: false },
+            ]
+        );
+
+        // V4.1 SWA bounded partial replay (`committed_end = source_end > cached = replay_start`):
+        // never places a cut <= source_end (which would split EncoderReplay), preserves later
+        // cuts > source_end, and keeps final capture when cached < prefill_end (even when
+        // source_end == prefill_end).
+        assert_eq!(
+            plan_segments(&two.prefix, &starts, &prompt, 3100, 1600, 1472, 2752, true, Some(64)),
+            vec![
+                V41Segment { end: 2800, capture: true },
+                V41Segment { end: 3098, capture: true },
+                V41Segment { end: 3100, capture: true },
+            ]
+        );
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &prompt, 3100, 3100, 2972, 2752, true, Some(64)),
+            vec![V41Segment { end: 3100, capture: true }]
+        );
+
+        // Never cuts inside an image span.
+        let image = cuteafd_core::MediaSpan {
+            start: 1450,
+            len: 100,
+            key: cuteafd_core::ImageKey([9; 32]).into(),
+        };
+        let image_prompt = prompt_with(tokens.clone(), &[image]);
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &image_prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![V41Segment { end: 3100, capture: true }]
+        );
+
+        // Scoring and cold_steps probes stay unsegmented (scoring probes are also cold).
+        let mut scoring_prompt = prompt_with(tokens.clone(), &[]);
+        scoring_prompt.job.probe = Some(Probe::new(ProbeSpec { score_from: Some(2000), ..Default::default() }));
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &scoring_prompt, 2000, 0, 0, 2752, true, Some(64)),
+            vec![V41Segment { end: 2000, capture: false }]
+        );
+        let mut cold_steps_prompt = prompt_with(tokens, &[]);
+        cold_steps_prompt.job.probe = Some(Probe::new(ProbeSpec {
+            cold_steps: vec![ProbeColdStep { end: 3100, decode: false }],
+            ..Default::default()
+        }));
+        assert_eq!(
+            plan_segments(&auto.prefix, &starts, &cold_steps_prompt, 3100, 0, 0, 2752, true, Some(64)),
+            vec![V41Segment { end: 3100, capture: true }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_start_follower_defers_until_intermediate_capture_and_wakes_immediately() {
+        let mut donor_tokens = vec![3u32; 2200];
+        donor_tokens[1500] = SYNTH_USER;
+        donor_tokens[1501] = 42;
+        let mut follower_tokens = vec![3u32; 2300];
+        follower_tokens[1500] = SYNTH_USER;
+        follower_tokens[1501] = 99; // Different user message after shared system prompt.
+
+        let donor = prompt_with(donor_tokens, &[]);
+        let follower = admission::Prepared {
+            request: prompt_with(follower_tokens, &[]),
+            media: cuteafd_engine::media::RequestMedia::new(Vec::new(), 1, 2300).unwrap(),
+            jobs: Vec::new(),
+        };
+        let waiters = std::collections::VecDeque::from([follower]);
+
+        // With PREFIX_POINT_BOUNDARIES=0 (only final prompt segment), distinct user prompt does not defer.
+        let off_segments = [V41Segment { end: 2200, capture: true }];
+        assert!(!prefix_deferred(
+            &waiters[0].request,
+            [PrefixDonor::from((&donor, &off_segments[..]))].into_iter(),
+            Some(64),
+        ));
+
+        // With PREFIX_POINT_BOUNDARIES=auto (shared_start=1500 pending in segment 0): follower defers
+        // and host_pending stays false so decode lanes do not spin at round 0.
+        let auto_segments = [
+            V41Segment { end: 1500, capture: true },
+            V41Segment { end: 2200, capture: true },
+        ];
+        let donor_seg0 = [PrefixDonor::from((&donor, &auto_segments[..]))];
+        assert!(prefix_waiters_blocked(&waiters, &donor_seg0, Some(64)));
+        assert!(!host_pending(false, false, &waiters, &donor_seg0, Some(64)));
+
+        // If the follower already has a cached prefix >= 1500, it never defers behind segment 0.
+        assert!(!prefix_deferred_with_resume(
+            &waiters[0].request,
+            donor_seg0.iter().copied(),
+            1500,
+            Some(64),
+        ));
+
+        // The moment the donor captures segment 0 and advances segment_index to 1, the follower
+        // wakes immediately even while the donor is still prefilling segment 1.
+        let donor_seg1 = [PrefixDonor::from((&donor, &auto_segments[1..]))];
+        assert!(!prefix_waiters_blocked(&waiters, &donor_seg1, Some(64)));
+        assert!(host_pending(false, false, &waiters, &donor_seg1, Some(64)));
+
+        // A cold-probe donor (`capture: false`) never blocks followers.
+        let cold_segments = [
+            V41Segment { end: 1500, capture: false },
+            V41Segment { end: 2200, capture: false },
+        ];
+        let cold_donor = [PrefixDonor::from((&donor, &cold_segments[..]))];
+        assert!(!prefix_waiters_blocked(&waiters, &cold_donor, Some(64)));
     }
 }

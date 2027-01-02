@@ -4792,6 +4792,30 @@ class ServeHttpClient:
         with urllib.request.urlopen(req, timeout=30.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def mini_g8_probe(self, model: str, prompts: Sequence[Mapping[str, str]], max_tokens: int,
+                      *, prompt_ids: Sequence[list[int]] | None = None) -> list[dict[str, Any]]:
+        """Ordinary single probe, or one ordered batch replaying the single probes' prompt IDs."""
+        bodies = [self._greedy_payload(model=model, messages=[{"role": "user", "content": p["prompt"]}],
+                                       max_tokens=max_tokens) for p in prompts]
+        if prompt_ids is None:
+            body, = bodies
+            endpoint, payload = "probe", {"body": body, "spec": {}}
+        else:
+            endpoint = "probe-batch"
+            payload = {"members": [{"body": body, "prompt_ids": ids}
+                                   for body, ids in zip(bodies, prompt_ids, strict=True)]}
+        req = urllib.request.Request(
+            self.base_url + "/v1/bench/" + endpoint, data=json.dumps(payload).encode(),
+            headers=self._headers(content_type="application/json"), method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+            result = json.load(resp)
+        replies = [result] if prompt_ids is None else result
+        if (not isinstance(replies, list) or len(replies) != len(prompts)
+                or not all(isinstance(r, dict) for r in replies)):
+            raise RuntimeError(f"Mini G8 invalid {endpoint} response for {len(prompts)} requests")
+        return replies
+
     def chat_completion_greedy(
         self,
         *,
@@ -5554,13 +5578,13 @@ def _read_mini_role_identity(
 def read_mini_g8_role(plan: BmsQualPlan) -> MiniG8Role:
     role = _read_mini_role_identity(plan, plan.mini_g8_role_receipt, "G8", required_feature="none")
     config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
-    if (plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
+    if (plan.topology.rtx_gpus != "1" or len(plan.topology.coordinator_gpus) != 1
             or plan.topology.spark_count != 0 or plan.topology.spark_hosts
             or plan.batch_widths != [1, 4, 16, 64]
             or { (a.kv_format, a.speculator) for a in plan.g8_arms }
                != {(kv, spec) for kv in ("i4m", "i8:i4m") for spec in ("off", "dspark")}
             or len(plan.g8_arms) != 4):
-        raise ValueError("Mini G8 requires exact TP1 GPU0/C64 four-arm scope")
+        raise ValueError("Mini G8 requires exact TP1/C64 four-arm scope")
     expected = {"CONCURRENCY": "64", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
                 "PREFILL_WAVES": "1", "SWA_KV_CACHE": "i8", "DRAFT_KV_CACHE": "fp8",
                 "VISION": "off", "AUDIO": "off", "HOST_CACHE_BYTES": "0",
@@ -5693,10 +5717,12 @@ def _verify_mini_container(plan: BmsQualPlan, role: MiniG8Role,
     """Same actual stock launcher, then independent device and mounted bytes before prompts."""
     container = f"cuteafd-coordinator-{plan.topology.instance}"
     cmd = ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"]
-    expected_uuid = _mini_g8_command(["nvidia-smi", "-i", "0", *cmd[1:]], run_subprocess, scope)
+    # Physical grant ordinal may differ from rank-local CUDA device 0.
+    physical = plan.topology.coordinator_gpus[0]
+    expected_uuid = _mini_g8_command(["nvidia-smi", "-i", str(physical), *cmd[1:]], run_subprocess, scope)
     visible = _mini_g8_command(["docker", "exec", container, *cmd], run_subprocess, scope)
     if not re.fullmatch(r"GPU-[0-9a-fA-F-]+", expected_uuid) or visible != expected_uuid:
-        raise RuntimeError(f"Mini {scope} actual container GPU UUID differs from sole GPU0")
+        raise RuntimeError(f"Mini {scope} actual container GPU UUID differs from sole GPU{physical}")
     paths = ["/opt/cuteafd/bin/cuteafd", "/opt/cuteafd/lib/libcuteafd_native.so",
              "/opt/cuteafd/share/PROGRAMS.json"]
     hashes = _mini_g8_command(["docker", "exec", container, "sha256sum", *paths], run_subprocess, scope)
@@ -5715,6 +5741,68 @@ def verify_mini_g8_container(plan: BmsQualPlan, role: MiniG8Role,
 def _mini_g8_evidence(plan: BmsQualPlan, arm: ArmSpec, kind: str, value: Any) -> None:
     path = Path(plan.output_dir) / f"{MINI_G8_EVIDENCE_PREFIX}{arm.arm_id}-{kind}.json"
     _atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def _mini_g8_primary(reply: Mapping[str, Any], model: str, prompt: Mapping[str, str]) -> dict[str, Any]:
+    """Bind the IDs and ordinary chat output to the same successful primary-model request."""
+    probe, usage, timing, server = (reply.get(k) for k in ("probe", "usage", "timing", "server"))
+    if (not all(isinstance(x, dict) for x in (probe, usage, timing, server))
+            or server.get("model") != model or probe.get("engine") != "inkling2_mini"
+            or probe.get("error") is not None or probe.get("no_speculation") is not False
+            or probe.get("cold") is not False):
+        raise RuntimeError("Mini G8 invalid primary probe identity, error or overrides")
+    for field, count in (("generated", "completion_tokens"), ("prompt_ids", "prompt_tokens")):
+        ids = probe.get(field)
+        if (not isinstance(ids, list) or not ids or not _mini_g8_positive_int(usage.get(count))
+                or len(ids) != usage[count] or any(type(t) is not int or not 0 <= t < 2**32 for t in ids)):
+            raise RuntimeError(f"Mini G8 missing or invalid {field} IDs for {prompt['id']}")
+    finish = timing.get("finish_reason")
+    if (not isinstance(finish, str) or not finish.strip()
+            or not all(isinstance(reply.get(k), str) for k in ("content", "reasoning"))):
+        raise RuntimeError("Mini G8 incomplete primary chat output")
+    return {"id": prompt["id"], "prompt_sha256": prompt["prompt_sha256"],
+            "prompt_ids": probe["prompt_ids"], "token_ids": probe["generated"],
+            "completion_tokens": usage["completion_tokens"], "finish_reason": finish,
+            "content": reply["content"], "reasoning_content": reply["reasoning"],
+            "speculation": usage.get("speculation")}
+
+
+# ProbeBatch::validate accepts 2..=16 members. Splitting W64 into four batches
+# would only test W16. These are submission widths, not scheduler occupancy.
+MINI_G8_ID_WIDTHS = (4, 16)
+
+
+def _check_mini_g8_members(records: Sequence[Mapping[str, Any]], expected: Sequence[Mapping[str, Any]],
+                           label: str) -> None:
+    # Compare in submission order. Indexing by prompt ID would discard divergent replicas.
+    if not records or len(records) != len(expected):
+        raise RuntimeError(f"Mini G8 {label} wrong member count")
+    for slot, (record, ref) in enumerate(zip(records, expected)):
+        for key in ("prompt_ids", "token_ids", "content", "reasoning_content", "finish_reason", "completion_tokens"):
+            if record[key] != ref[key]:
+                raise RuntimeError(f"Mini G8 {label} member {slot} differs in {key}")
+
+
+def _mini_g8_batches(client: ServeHttpClient, model: str, prompts: Sequence[Mapping[str, str]],
+                     primary: Sequence[Mapping[str, Any]], max_tokens: int, arm: ArmSpec) -> dict[str, Any]:
+    checks = {}
+    for width in MINI_G8_ID_WIDTHS:
+        batches = []
+        for start in range(0, len(prompts), width):
+            indices = [(start + i) % len(prompts) for i in range(width)]
+            panel = [prompts[i] for i in indices]
+            expected = [primary[i] for i in indices]
+            before = client.get_settled_stats()
+            replies = client.mini_g8_probe(model, panel, max_tokens,
+                                           prompt_ids=[p["prompt_ids"] for p in expected])
+            records = [_mini_g8_primary(r, model, p) for r, p in zip(replies, panel, strict=True)]
+            activity = extract_speculation_activity(before, client.get_settled_stats(), records)
+            if arm.role == "spec_cand" and not activity["active"]:
+                raise RuntimeError(f"Mini G8 {arm.arm_id} W{width} inactive dSpark batch")
+            _check_mini_g8_members(records, expected, f"{arm.arm_id} W{width}")
+            batches.append({"records": records, "activity": activity})
+        checks[str(width)] = batches
+    return checks
 
 
 def run_g8_invariance_stage(
@@ -5874,6 +5962,31 @@ def run_g8_invariance_stage(
                         "prompts": spec_records,
                         "speculation_activity": spec_activity,
                     }
+                if mini_role is not None:
+                    # Probes reserve the bench exclusively. Keep the concurrent chat gates intact
+                    # and measure primary decode vs dSpark separately, with its own activity window.
+                    before = client.get_settled_stats()
+                    primary = [_mini_g8_primary(client.mini_g8_probe(served_model, [p], plan.max_tokens)[0],
+                                                served_model, p) for p in prompts]
+                    activity = extract_speculation_activity(before, client.get_settled_stats(), primary)
+                    _mini_g8_evidence(plan, arm, "primary", {"records": primary, "activity": activity})
+                    ordinary = by_width["1"] if arm.role == "decode_ref" else spec_records
+                    # Tie each probe back to its original greedy stream, including IDs if exposed.
+                    if len(ordinary) != len(primary) or any(
+                            any(r.get(k) != p[k] for k in ("id", "prompt_sha256", "content", "finish_reason", "completion_tokens"))
+                            or (r.get("reasoning_content") or "") != p["reasoning_content"]
+                            or ("token_ids" in r and r["token_ids"] != p["token_ids"])
+                            for r, p in zip(ordinary, primary)):
+                        raise RuntimeError(f"Mini G8 {arm.arm_id} primary differs from greedy chat")
+                    arm_receipts[arm.arm_id]["primary"] = primary
+                    arm_receipts[arm.arm_id]["primary_activity"] = activity
+                    if arm.role == "spec_cand":
+                        reference = arm_receipts[arm.arm_id.removesuffix("-spec") + "-decode"]["primary"]
+                        if not activity["active"]:
+                            raise RuntimeError(f"Mini G8 {arm.arm_id} W1 inactive dSpark")
+                        _check_mini_g8_members(primary, reference, f"{arm.arm_id} W1")
+                    arm_receipts[arm.arm_id]["probe_batches"] = _mini_g8_batches(
+                        client, served_model, prompts, primary, plan.max_tokens, arm)
             finally:
                 tracker.teardown_all()
 
@@ -6005,6 +6118,9 @@ def run_g8_invariance_stage(
             for rec in arm_receipts.values()
             if rec.get("admitted_concurrency") is not None
         },
+        **({"primary_token_ids": "PASS", "concurrent_token_ids": {
+            str(w): "PASS" if w in MINI_G8_ID_WIDTHS else "UNTESTED" for w in plan.batch_widths if w > 1
+        }} if mini_role else {}),
         "widths_ok": widths_ok,
         "spec_decode_parity": spec_parity["spec_decode_parity"],
         "spec_vs_decode_ok": spec_parity["spec_vs_decode_ok"],
@@ -7845,6 +7961,11 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
         g8 = stages_data["g8-invariance"]
         lines.extend(["", f"## G8 — Batch-Width Invariance, `spec == decode`, and Fail-Closed Refusals (`{g8['verdict']}`)"])
         if not _append_stage_error_lines(lines, g8):
+            if g8.get("concurrent_token_ids"):
+                lines.append("Mini decode and dSpark checks compare width-1 prompt and generated IDs "
+                             "with every member of width-4 and width-16 probe batches. "
+                             "Widths describe submitted requests, not measured scheduler occupancy. "
+                             "Width 64 checks decode chat only. Concurrent IDs at width 64 are untested.")
             lines.extend(
                 [
                     "",

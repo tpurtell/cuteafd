@@ -338,16 +338,23 @@ impl Layer {
         let all: f64 = members(placement.resident).map(|expert| uses[expert]).sum();
         let sent: f64 = members(&self.to_sparks).map(|expert| uses[expert]).sum();
         let kept = all - sent;
-        let now = if on_card < 0.25 || all == 0.0 { 0.0 } else { kept / all };
+        // While the Sparks are last, the card's part only grows, but for the rounding to whole experts.
+        let sparks_last = slack > 0.0;
+        let whole = kept >= ALL * all;
+        // If these waves used next to nothing on the card, its part is 0, whatever the residents were used for before.
+        let now = if all == 0.0 || (on_card < 0.25 && !sparks_last) { 0.0 } else { kept / all };
         if let Some(stats) = stats {
             stats.decisions += 1;
             stats.min_slack_us = Some(stats.min_slack_us.map_or(slack, |old| old.min(slack)));
             stats.max_slack_us = Some(stats.max_slack_us.map_or(slack, |old| old.max(slack)));
             stats.last_kept_use = Some(now);
-            stats.positive_slack_at_full_share += u64::from(slack > 0.0 && now >= ALL);
+            stats.positive_slack_at_full_share += u64::from(sparks_last && whole);
         }
-        if slack > 0.0 && now >= ALL {
-            return false;
+        if sparks_last && whole {
+            self.want = 1.0;
+            let changed = self.to_sparks.iter().any(|sent| *sent != 0);
+            self.to_sparks.fill(0);
+            return changed;
         }
         // Experts a wave would have on the card with every resident computed there.
         let full = if on_card < 0.25 { on_sparks } else { on_card / now.max(0.02) };

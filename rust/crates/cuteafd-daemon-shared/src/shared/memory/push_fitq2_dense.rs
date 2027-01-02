@@ -1661,6 +1661,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
 /// than one block of rows. Another one of the tower, which the family names as well, is stored as BF16.
 #[test]
 fn pushed_decoded_matrices_match_mounted() -> Result<()> {
+    use crate::shared::experts::rtx::push::tests::receive_dense;
     use crate::shared::fitq2_staging::{HostArenaSink, stage_bf16_rows, stage_dense_projections, stage_exact_tensors};
     use cuteafd_loader_io::formats::fitq2::{
         Forms,
@@ -1677,14 +1678,16 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
     let dir = tempfile::tempdir_in(fixture.directory())?;
     let snapshot = dir.path();
     let (kv_a, fc2) = ([DECODE_ROWS + 192, 256], [DECODE_ROWS + 48, 144]);
+    // The last view of the arena ends between two alignment steps.
+    let exact_fc2 = [fc2[0], fc2[1] + 1];
     write_package(snapshot, serde_json::json!({"num_hidden_layers": 1}), vec![
         ("L0.in", 0, signs_record(256, 128, 11)),
         (&format!("{Q_A}.weight"), 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
         (KV_A, 0, linear_record("plain8", kv_a, [128, 64], "L0.in", 13)),
         ("VISION.in", -1, signs_record(144, 16, 15)),
         (FC2, -1, linear_record("fq6", fc2, [16, 1], "VISION.in", 16)),
-        (EXACT_FC2, -1, (serde_json::json!({"kind":"exact","dtype":"BF16","role":"vision","shape":fc2}),
-            vec![PartSpec("data", "BF16", fc2.to_vec(), patterned_bytes(17, "BF16", 2 * fc2[0] * fc2[1]))])),
+        (EXACT_FC2, -1, (serde_json::json!({"kind":"exact","dtype":"BF16","role":"vision","shape":exact_fc2}),
+            vec![PartSpec("data", "BF16", exact_fc2.to_vec(), patterned_bytes(17, "BF16", 2 * exact_fc2[0] * exact_fc2[1]))])),
     ], |_| {});
     for (path, name, value) in [(snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
         (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator")] {
@@ -1703,8 +1706,9 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
     let staging = plan_dense_staging(&view, &expected, &[6, 8], 0, 1, split)?;
     let mut regions = staging.iter().flat_map(Projection::arena_regions).collect::<Vec<_>>();
     regions.extend([(KV_A.to_owned(), 2 * kv_a[0] * kv_a[1]), (FC2.to_owned(), 2 * fc2[0] * fc2[1]),
-        (EXACT_FC2.to_owned(), 2 * fc2[0] * fc2[1])]);
+        (EXACT_FC2.to_owned(), 2 * exact_fc2[0] * exact_fc2[1])]);
     let layout = WeightArenaLayout::new("decoded", regions)?;
+    ensure!(layout.bytes() % WeightArenaLayout::ALIGNMENT != 0);
 
     let mut mounted = HostArenaSink::new(layout.clone());
     stage_dense_projections(snapshot, &staging, &mut mounted)?;
@@ -1745,11 +1749,11 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
     let mut outputs = [None];
     let (plans, receivers) = prepare(&view, [layout.clone()], [device], Some(contract()), [budget], &mut outputs)?;
     let (root, _) = namespace(snapshot)?;
-    for (plan, receiver) in plans.iter().zip(receivers) {
+    for (plan, receiver) in plans.into_iter().zip(receivers) {
         // One copy of the shared input signs, the output signs of both layer matrices, and the row scales.
         ensure!(receiver.recipe.signs.len() == 4 && plan.host_bytes as usize
             == 256 / 8 + 128 / 8 + kv_a[0] / 8 + (144usize.div_ceil(32) * 4) + 4 * (kv_a[0] + fc2[0]));
-        land_receiver(&root, device, &layout, plan, receiver)?;
+        receive_dense(device, &root, plan, receiver)?;
     }
     let [output] = outputs;
     let arena = output.context("no delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;

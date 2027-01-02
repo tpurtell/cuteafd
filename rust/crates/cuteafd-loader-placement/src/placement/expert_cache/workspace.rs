@@ -2,7 +2,7 @@
 //! whether a layer gets all its experts and prefills on the cards.
 use super::{Fitq2PartialCacheAdmission, PartialCacheFallback};
 use anyhow::{Context, Result};
-use cuteafd_core::expert_cache::{StartupFillPlan, V1_MAX_LOCAL_SLOTS_PER_LAYER};
+use cuteafd_core::expert_cache::{local_slot_cap, StartupFillPlan};
 
 /// What the experts' workspace on the cards is large enough for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +22,10 @@ pub enum Attempt<T> {
 }
 
 impl CacheWorkspace {
-    pub fn of(cache: &Fitq2PartialCacheAdmission, decode_rows: usize) -> Self {
-        if cache.workspace_rows > decode_rows { Self::Prefill } else { Self::Decode }
+    /// What the cards use the workspace of `cache` for. Its rows don't tell, as a prefill unit may be as small as a decode step.
+    pub fn of(cache: &Fitq2PartialCacheAdmission) -> Self {
+        let prefills = cache.plan.pinned_layer_count > 0 || cache.split.prefill.is_some() || complete_layers(&cache.plan).next().is_some();
+        if prefills { Self::Prefill } else { Self::Decode }
     }
 
     /// Rows of the workspace. Layers pinned whole and split layers prefill on the cards whatever the fill does.
@@ -33,8 +35,7 @@ impl CacheWorkspace {
 
     /// The most experts of a layer with `experts` that the fill may give the cards.
     pub fn layer_cap(self, experts: usize) -> usize {
-        let most = match self { Self::Prefill => experts, Self::Decode => experts.saturating_sub(1) };
-        most.min(V1_MAX_LOCAL_SLOTS_PER_LAYER)
+        match self { Self::Prefill => local_slot_cap(experts), Self::Decode => local_slot_cap(experts).min(experts.saturating_sub(1)) }
     }
 
     /// Whether `fill` leaves the workspace without a use.
@@ -61,9 +62,9 @@ pub fn solve_workspace<T>(mut solve: impl FnMut(CacheWorkspace) -> Result<Attemp
 }
 
 /// The choice for `cuteafd plan --layout` and the start's log.
-pub fn workspace_note(cache: &Fitq2PartialCacheAdmission, decode_rows: usize) -> String {
+pub fn workspace_note(cache: &Fitq2PartialCacheAdmission) -> String {
     let complete = complete_layers(&cache.plan).collect::<Vec<_>>();
-    let kind = match CacheWorkspace::of(cache, decode_rows) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
+    let kind = match CacheWorkspace::of(cache) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
     format!("expert workspace on each card for {kind}: {} rows, {} bytes; {} layers of the cache are complete {complete:?}",
         cache.workspace_rows, cache.card_workspace.iter().sum::<u64>(), complete.len())
 }
@@ -126,10 +127,9 @@ mod tests {
         assert_eq!([CacheWorkspace::Prefill, CacheWorkspace::Decode].map(|workspace| workspace.rows(false, 64, 4096)), [4096, 64]);
     }
 
-    /// More than 511 slots come with #1775's next step.
     #[test]
-    fn no_layer_gets_more_slots_than_its_maps_allow() {
-        for (experts, caps) in [(256, [256, 255]), (384, [384, 383]), (511, [511, 510]), (512, [511, 511]), (896, [511, 511])] {
+    fn only_a_complete_layer_gets_512_slots() {
+        for (experts, caps) in [(256, [256, 255]), (384, [384, 383]), (511, [511, 510]), (512, [512, 511]), (513, [511, 511]), (896, [511, 511])] {
             assert_eq!([CacheWorkspace::Prefill, CacheWorkspace::Decode].map(|workspace| workspace.layer_cap(experts)), caps, "{experts}");
         }
     }

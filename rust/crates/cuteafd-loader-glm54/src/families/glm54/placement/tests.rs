@@ -1423,8 +1423,8 @@ fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
         assert_eq!(complete_layers(&cache.plan).count(), big.routed.len(), "{boundary}");
         assert_eq!((cache.workspace_rows, cache.card_workspace), (most_rows, workspace(most_rows)?), "{boundary}");
         assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
-        assert!(workspace_note(cache, decode_rows).contains(&format!("for prefill: {most_rows} rows, {} bytes; 75 layers of the cache are complete",
-            workspace(most_rows)?.iter().sum::<u64>())), "{}", workspace_note(cache, decode_rows));
+        assert!(workspace_note(cache).contains(&format!("for prefill: {most_rows} rows, {} bytes; 75 layers of the cache are complete",
+            workspace(most_rows)?.iter().sum::<u64>())), "{}", workspace_note(cache));
 
         // A card too small for the last expert of every layer. Half of what the workspace for prefill takes more is missing beside
         // it, so the smaller one has room for some of those experts.
@@ -1438,11 +1438,11 @@ fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
         let cache = none.partial_expert_cache.as_ref().unwrap();
         assert_eq!(complete_layers(&cache.plan).count(), 0, "{boundary}");
         assert!(cache.plan.layers.iter().all(|layer| layer.resident_count < experts), "{boundary}");
-        assert_eq!((CacheWorkspace::of(cache, decode_rows), cache.card_workspace), (CacheWorkspace::Decode, workspace(decode_rows)?), "{boundary}");
+        assert_eq!((CacheWorkspace::of(cache), cache.card_workspace), (CacheWorkspace::Decode, workspace(decode_rows)?), "{boundary}");
         assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
         let free = none.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
         assert!(free >= *last.iter().max().unwrap(), "{boundary}: {free} bytes are free, so this card shows nothing");
-        assert!(workspace_note(cache, decode_rows).contains("for decode: 64 rows"), "{}", workspace_note(cache, decode_rows));
+        assert!(workspace_note(cache).contains("for decode: 64 rows"), "{}", workspace_note(cache));
     }
     Ok(())
 }
@@ -1671,12 +1671,14 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
         // 1. Default `Off`: `dmabuf_kv == false`, 2 staging mark slots when host cache is on.
         let off_in = make_inputs(KvTierPlanMode::Off, vec![SPARK; 4], None)?;
         assert!(!off_in.dmabuf_kv);
+        assert!(off_in.clone().plan_record_scratch().is_err());
         assert_eq!(off_in.mark_slots, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
         let off_admitted = admit(&off_in)?;
 
         // 2. `HostDdr5`: `dmabuf_kv == false`, full device mark slots (> 2), zero dmabuf delta.
         let ddr5_in = make_inputs(KvTierPlanMode::HostDdr5, vec![SPARK; 4], None)?;
         assert!(!ddr5_in.dmabuf_kv);
+        assert!(ddr5_in.clone().plan_record_scratch().is_err());
         assert!(ddr5_in.mark_slots > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
         let ddr5_admitted = admit(&ddr5_in)?;
         assert!(ddr5_admitted.placement.pool_tokens > 0);
@@ -1700,6 +1702,35 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
             let want_kv = rounded(cache_layout.bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
             let want_idx = rounded(cache_layout.index_bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
             let spark_owners = owners(&spark_admitted.solved);
+            assert!(spark_in.record_scratch().is_none());
+            assert!(!spark_owners.contains_key(RecordScratchPlan::id(0).as_str()));
+            if mode == KvTierPlanMode::Spark {
+                let mut priced = spark_in.clone();
+                if kv_cache.is_bms() {
+                    assert!(priced.plan_record_scratch().is_err());
+                    assert!(priced.record_scratch().is_none());
+                } else {
+                    priced.plan_record_scratch()?;
+                    for invalidate in [
+                        |i: &mut Glm54Inputs| i.dmabuf_kv = false,
+                        |i: &mut Glm54Inputs| i.sparks = 0,
+                        |i: &mut Glm54Inputs| i.cfg.kv_cache = MlaKvLayout::I4m,
+                        |i: &mut Glm54Inputs| i.shape.decode_rows += 1,
+                    ] {
+                        let mut stale = priced.clone();
+                        invalidate(&mut stale);
+                        assert!(stale.check_record_scratch().is_err());
+                        assert!(admit(&stale).is_err());
+                    }
+                    let solved = admit(&priced)?.solved;
+                    let charges = owners(&solved);
+                    let plan = priced.record_scratch().unwrap();
+                    for rank in 0..gpus {
+                        assert_eq!(charges[RecordScratchPlan::id(rank).as_str()], plan.raw as u64);
+                        assert!(!solved.items(Location::coordinator(rank as u8))?.iter().any(|i| i.group.eq_ignore_ascii_case("other")));
+                    }
+                }
+            }
             for gpu in 0..gpus {
                 assert_eq!(
                     spark_owners.get(format!("glm54.cache.{gpu}.kv").as_str()).copied(),

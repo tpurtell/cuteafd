@@ -2307,6 +2307,7 @@ mod tests {
                 (2, "context", AttentionPlacement::Context, true, true, None),
                 (2, "heads", AttentionPlacement::Heads, false, false, None),
                 (2, "heads", AttentionPlacement::Heads, true, true, None),
+                (2, "heads", AttentionPlacement::Heads, true, false, is_int.then_some("TP2_DFLASH=off")),
                 // 2x RTX layers (refused for all formats in serve; names format for int KV!)
                 (2, "layers", AttentionPlacement::Layers, false, false, Some("ATTENTION_PLACEMENT=layers")),
                 (2, "layers", AttentionPlacement::Layers, true, true, Some("ATTENTION_PLACEMENT=layers")),
@@ -2332,6 +2333,16 @@ mod tests {
                         assert!(adm_res.is_ok(), "admission must agree on acceptance");
                     }
                 }
+            }
+        }
+
+        // BMS has no Heads path. Refuse before reading even an empty inventory.
+        for &fmt in MlaKvLayout::BMS {
+            for dfly2 in [false, true] {
+                let err = super::validate_serve_kv_launch(fmt, 2, "heads", dfly2, true, 64, &empty_manifest)
+                    .unwrap_err().to_string();
+                assert!(err.contains(&format!("BMS MLA_KV_CACHE={fmt}")), "{err}");
+                assert!(err.contains("ATTENTION_PLACEMENT=heads"), "{err}");
             }
         }
 

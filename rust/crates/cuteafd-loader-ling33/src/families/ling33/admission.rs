@@ -9,7 +9,7 @@ use super::{
         spark_links, spark_links_with_masks, spark_location, Admitted, Draft, Ling33Inputs,
         Ling33Vision, PartialCacheContract, PartialCacheFallback, Shortfall,
     },
-    routed::{self, CardClass},
+    routed::{self, CardClass, RoutedBank},
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::Category;
@@ -18,7 +18,8 @@ use cuteafd_loader_placement::placement::{
     graph_reserve::{self, WorkingSet},
     fitq2_admission::{budgets_and_code, lacks_memory},
     planner::{serving::HostPrefixOwners, Allocation, Context, Lifetime, Location, Phase, Refusal},
-    Onboard, PoolFacts, PoolMemory, ResidentWeights,
+    expert_cache::{Attempt, CacheWorkspace},
+    Onboard, PoolFacts, PoolMemory, PoolPolicy, PreparedSparkLink, ResidentWeights,
 };
 use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_plan::plan::MediaMode;
@@ -490,20 +491,7 @@ pub fn admit_with_boundary(
     replies: SparkReplyFormats,
     swap: &ExpertSwapOptions,
 ) -> Result<(Ling33Inputs, Admitted)> {
-    use cuteafd_core::expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER};
-    use cuteafd_loader_placement::{
-        formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
-        placement::{
-            expert_cache::{
-                classify_partial_cache_shortfall, extract_online_expert_codes,
-                is_capacity_shortfall, is_spark_capacity_shortfall, unfilled_cache_fallback,
-                Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
-            },
-            fitq2_admission::rising,
-            planner::{Pin, Request},
-        },
-    };
-    use std::collections::BTreeSet;
+    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::expert_cache::solve_workspace};
 
     let boundary = swap.boundary;
     if !boundary.is_enabled() {
@@ -540,8 +528,6 @@ pub fn admit_with_boundary(
         );
     }
 
-    let (_, routed_tp) = routed::ep_tp(inputs.sparks)?;
-
     // Pass 1: exact `Off` discovery to lock target KV pool (`pool_tokens*`) and audit baseline.
     let pass1 = admit(launch, &inputs, onboard, replies)?;
     let target_pool_tokens = pass1.placement.pool_tokens;
@@ -562,7 +548,6 @@ pub fn admit_with_boundary(
         return Ok((inputs, fallback_off(pass1, PartialCacheFallback::AllLayersOnCards)));
     }
 
-    let cfg = &launch.catalog.cfg;
     let online_spark_extra = if online_mode {
         let (arena, reg) =
             cuteafd_loader_placement::placement::expert_cache::spark_expert_export_bytes()?;
@@ -638,6 +623,62 @@ pub fn admit_with_boundary(
     let mut locked_pool = inputs.pool;
     locked_pool.pin_selected(target_pool_tokens);
 
+    let given = CacheStart { launch, bank, inputs: &inputs, onboard, replies, swap, pinned: initial_pinned_p..=max_pinned_p, masked_links,
+        locked_pool, target_pool_tokens, ref_off_onboard_layers, ref_off_arena_bytes };
+    Ok(match solve_workspace(|workspace| {
+        #[cfg(test)]
+        TRIED.with_borrow_mut(|tried| tried.push(workspace));
+        admit_cache(&given, workspace)
+    })? {
+        Ok(solved) => solved,
+        Err(reason) => (inputs, fallback_off(pass1, reason)),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The workspaces that the launches of this thread were solved with.
+    pub(super) static TRIED: std::cell::RefCell<Vec<CacheWorkspace>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What [`admit_with_boundary`] knows before it chooses the card's expert workspace.
+struct CacheStart<'a> {
+    launch: &'a Launch,
+    bank: &'a RoutedBank,
+    inputs: &'a Ling33Inputs,
+    onboard: Onboard,
+    replies: SparkReplyFormats,
+    swap: &'a ExpertSwapOptions,
+    pinned: std::ops::RangeInclusive<usize>,
+    masked_links: Vec<PreparedSparkLink>,
+    locked_pool: PoolPolicy,
+    target_pool_tokens: u64,
+    ref_off_onboard_layers: usize,
+    ref_off_arena_bytes: u64,
+}
+
+/// Passes 1b and 2 with one size of the card's expert workspace, which the dry run has to leave room for.
+fn admit_cache(given: &CacheStart<'_>, workspace: CacheWorkspace) -> Result<Attempt<(Ling33Inputs, Admitted)>> {
+    use cuteafd_core::expert_cache::StartupFillBudget;
+    use cuteafd_loader_placement::{
+        formats::fitq2::{rank_arena_layout, RoutedLayerStaging},
+        placement::{
+            expert_cache::{
+                classify_partial_cache_shortfall, extract_online_expert_codes,
+                is_capacity_shortfall, is_spark_capacity_shortfall, unfilled_cache_fallback,
+                Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            },
+            fitq2_admission::rising,
+            planner::{Pin, Request},
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let &CacheStart { launch, bank, inputs, onboard, replies, swap, ref pinned, ref masked_links, locked_pool, target_pool_tokens,
+        ref_off_onboard_layers, ref_off_arena_bytes } = given;
+    let (boundary, online_mode, cfg) = (swap.boundary, swap.boundary.is_online(), &launch.catalog.cfg);
+    let (_, routed_tp) = routed::ep_tp(inputs.sparks)?;
+
     struct DryCandidate {
         pinned_p: usize,
         workspace_rows: usize,
@@ -651,7 +692,7 @@ pub fn admit_with_boundary(
 
     let run_dry_pass = |include_online: bool| -> Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
         let mut last_fallback: Option<PartialCacheFallback> = None;
-        for pinned_p in initial_pinned_p..=max_pinned_p {
+        for pinned_p in pinned.clone() {
             let remote_count = inputs.routed.len() - pinned_p;
             let mut split = Fitq2SplitWorkSizing::compute(
                 launch.shape.decode_rows,
@@ -665,17 +706,12 @@ pub fn admit_with_boundary(
             }
             // As the `split_prefill` fact that Pass 2 counts by: then the partial layers prefill on the card too.
             let split_prefill = split.prefill.is_some();
-            let workspace_rows = if pinned_p == 0 && !split_prefill {
-                launch.shape.decode_rows
-            } else {
-                launch.shape.most_rows()
-            };
+            let workspace_rows = workspace.rows(pinned_p > 0 || split_prefill, launch.shape.decode_rows, launch.shape.most_rows());
             // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`): the cache may hold
-            // every class, but only the pinned layers prefill unless prefill splits. It never completes a layer, having too
-            // few slots for one.
-            const { assert!(V1_MAX_LOCAL_SLOTS_PER_LAYER < routed::GEOMETRY.experts as usize) };
+            // every class. The pinned layers prefill, all layers do if prefill splits, and with the workspace for prefill the
+            // fill may complete a layer of any class.
             let dry_classes = bank.card_classes(cfg, inputs.routed.iter().enumerate()
-                .map(|(index, &layer)| (layer, index < pinned_p || split_prefill)));
+                .map(|(index, &layer)| (layer, index < pinned_p || split_prefill || workspace == CacheWorkspace::Prefill)));
             let [ws_scratch, ws_output] =
                 bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
@@ -746,7 +782,7 @@ pub fn admit_with_boundary(
                 Err(err) => {
                     let err = anyhow::Error::new(err);
                     if onboard == Onboard::Auto
-                        && pinned_p < max_pinned_p
+                        && pinned_p < *pinned.end()
                         && is_spark_capacity_shortfall(&err)
                     {
                         last_fallback = Some(classify_partial_cache_shortfall(&err));
@@ -784,7 +820,7 @@ pub fn admit_with_boundary(
         let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
             detail: "no feasible P_min found for partial expert cache".into(),
         });
-        return Ok((inputs, fallback_off(pass1, reason)));
+        return Ok(Attempt::Refused(reason));
     };
 
     let target_pool_tokens = dry_admitted.placement.pool_tokens;
@@ -806,7 +842,7 @@ pub fn admit_with_boundary(
         let fill_budget = StartupFillBudget {
             boundary,
             cache_bytes: cache_budget,
-            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            per_layer_local_cap: workspace.layer_cap(cfg.experts),
             arena_alignment_bytes: 256,
             exec_workspace_bytes: 0,
             decode_lanes: 1,
@@ -822,6 +858,11 @@ pub fn admit_with_boundary(
         if partial_staged.is_empty() {
             break;
         }
+        // Layers that are pinned whole prefill with the programs of their class. The cache paid for those of both, which
+        // only a layer that it completes can need, or split layers, and those need them with either workspace.
+        if workspace.idles(split.prefill.is_some(), &plan) {
+            return Ok(Attempt::Idle);
+        }
         let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
         // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
         // excluded from online swap tables; only genuinely partial-residency layers (`is_some()`)
@@ -834,7 +875,7 @@ pub fn admit_with_boundary(
             let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
                 detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
             });
-            return Ok((inputs, fallback_off(pass1, reason)));
+            return Ok(Attempt::Refused(reason));
         }
         let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
             online_sizing
@@ -903,7 +944,7 @@ pub fn admit_with_boundary(
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 });
                 admitted.partial_cache_fallback = None;
-                return Ok((pass2_inputs, admitted));
+                return Ok(Attempt::Admitted((pass2_inputs, admitted)));
             }
             Ok(admitted) => {
                 last_error = Some(anyhow::anyhow!(
@@ -926,7 +967,7 @@ pub fn admit_with_boundary(
     }
 
     let reason = unfilled_cache_fallback(last_error.as_ref(), dry_omitted_online.then_some(primary_fallback).flatten());
-    Ok((inputs, fallback_off(pass1, reason)))
+    Ok(Attempt::Refused(reason))
 }
 
 /// The drafter is the default, so a launch that only lacks its memory says how to start (#1396). `fits_without_it` plans the

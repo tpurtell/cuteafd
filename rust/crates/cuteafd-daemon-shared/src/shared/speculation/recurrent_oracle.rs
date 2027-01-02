@@ -1,14 +1,22 @@
 //! Real checkpoint forward oracle; run only through golden-run's native-test.
+#[cfg(test)]
 use super::{recurrent_forward::{Rank,ProgramsForRank},recurrent_weights::Weights,
     recurrent_cache::{ContextBank,ContextState},dflash::DraftSeq};
+#[cfg(test)]
 use crate::shared::{experts::rtx::dense::{DenseLoad,Operand,Rect},
-    memory::{device::{Allocation,Device,Stream},Tag,weight_arena::DeviceWeightArena}};
+    memory::{device::{Device,Stream},weight_arena::DeviceWeightArena}};
 use anyhow::{ensure,Context,Result};
+#[cfg(test)]
 use cuteafd_core::memory_layout::ArenaTag;
+#[cfg(test)]
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::Checkpoint, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout};
+#[cfg(test)]
 use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout};
+#[cfg(test)]
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use std::{collections::BTreeMap,path::Path,rc::Rc,os::unix::fs::FileExt};
+#[cfg(test)]
+use std::{collections::BTreeMap,rc::Rc};
+use std::{path::Path,os::unix::fs::FileExt};
 
 fn tensor(path:&Path,name:&str)->Result<Vec<u8>> {
     let header=cuteafd_loader_io::read_safetensors_metadata(path)?.into_iter().find(|t|t.name==name).context("oracle fixture tensor absent")?;

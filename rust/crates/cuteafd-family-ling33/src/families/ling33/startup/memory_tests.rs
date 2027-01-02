@@ -423,7 +423,7 @@ fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
         if drafter { flags.extend(["--draft", &path]); }
         started(Arc::clone(&build), gpus, &flags, |_, runtime, _| {
             let backend = &runtime.backend;
-            let cut = sections(&backend.engine().list, gpus, &backend.host().onboard);
+            let cut = sections(&backend.engine().list, gpus, backend.host().onboard.all());
             let counted = (0..gpus).map(|gpu| census(&cut, gpu)).map(|c| (c.graphs, c.launches, c.spec_graphs, c.spec_launches)).collect::<Vec<_>>();
             let buckets = cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(backend.sizes().decode_rows).len();
             assert_eq!((buckets, counted), (7, expected), "{gpus} cards, drafter {drafter}");

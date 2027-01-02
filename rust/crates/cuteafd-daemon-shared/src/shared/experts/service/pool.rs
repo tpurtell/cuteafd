@@ -221,6 +221,7 @@ impl Experts {
 /// The bound views retain the single private backing together with the
 /// verified inverse extents. No worker or pull reader may publish them yet.
 pub(super) struct LoadedRank<'d> {
+    slots: returns::Slots,
     verified: VerifiedRank,
     weights: Weights<'d>,
     device: Device<'d>,
@@ -305,10 +306,12 @@ impl<D: RemoteArenaResponderDriver> Drop for ArmedGeneration<'_, '_, D> {
         if library.is_quarantined_after_failed_drain() {
             // Retain the streams, programs and packed weights as well as the
             // module's device buffers. Retain the CUDA event and THP pin too.
+            self.rank.slots.finish(false);
             std::mem::forget(pin);
             std::mem::forget(std::mem::take(&mut self.owners));
             return;
         }
+        self.rank.slots.finish(true);
         // SAFETY: every copy and compute stream that can use this credit has
         // drained and the exclusive generation cannot queue any further work.
         unsafe { pin.close() };
@@ -344,6 +347,7 @@ impl<'d> LoadedRank<'d> {
         }
         load_watch::check()?;
         Ok(Self {
+            slots: returns::Slots::new(),
             verified,
             weights,
             device,
@@ -358,6 +362,7 @@ impl<'d> LoadedRank<'d> {
         stream: &TcpStream,
         system: &dyn ThpSystem,
     ) -> Result<Generation<'_, 'd>> {
+        ensure!(self.slots.available(), "busy or quarantined Spark slots");
         let _watch = load_watch::LoadWatch::new(stream)?;
         ensure!(
             self.device.library.cuda_get_device()? == self.device.id,

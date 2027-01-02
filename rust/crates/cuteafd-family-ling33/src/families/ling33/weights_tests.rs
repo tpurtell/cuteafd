@@ -254,7 +254,7 @@ pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaO
             _ => regions.push((name.to_owned(), bytes / part)),
         }
     };
-    let (mut regions, mut staging, mut fp8) = (vec![(INV_FREQ.to_owned(), cfg.qk_rope_dim / 2 * 4)], Vec::new(), Vec::new());
+    let (mut regions, mut staging, mut fp8) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(catalog) = &package.official {
         for (name, tensor) in catalog.tensors.iter().filter(|(name, _)| owns(name) && !name.contains(".experts.") && !is_vision_tensor(name)) {
             if tensor.stored != Stored::Fp8 {
@@ -291,6 +291,8 @@ pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaO
             exact(&mut regions, name, record.parts["data"].byte_length as usize);
         }
     }
+    // Last, as `DenseCard` has it: the arena ends where these few bytes do.
+    regions.push((INV_FREQ.to_owned(), cfg.qk_rope_dim / 2 * 4));
     Planned { arena: WeightArenaLayout::new(format!("ling33/dense/{gpu}"), regions).unwrap(), staging, fp8, gpu, gpus }
 }
 
@@ -688,6 +690,30 @@ fn pushed_cards_without_sparks_match_mounted_ones() -> Result<()> {
         assert_eq!(bound, 2);
     }
     Ok(())
+}
+
+/// Cards whose experts are all on Sparks receive their dense weights alone.
+fn check_without_experts<const N: usize>(package: &Package) -> Result<()> {
+    let planned: [Planned; N] = std::array::from_fn(|gpu| plan(package, gpu, N));
+    let group: Group<N> = Group::new(std::array::from_fn(|gpu| planned[gpu].card(package)), package.expected.clone());
+    let demand = group.demand()?;
+    for (card, demand) in group.cards.iter().zip(&demand) {
+        ensure!(card.arena.bytes() % WeightArenaLayout::ALIGNMENT != 0 && demand.tail > 0,
+            "the host part must follow an arena that ends between two alignment steps");
+    }
+    let budgets = demand.map(|demand| demand.staging.bytes().unwrap());
+    let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| group.selection(view, rank, staging);
+    check_fitq2_alone(&package.view, group.layouts(), group.contract(&selection), budgets, vec![], &std::array::from_fn(|_| vec![]),
+        |rank| mounted(&group.cards[rank]),
+        |rank, arena| check_bound(&group.cards[rank], &adopt(&group.cards[rank], arena)?, arena.allocation().device.library))
+}
+
+#[test]
+fn pushed_cards_without_experts_match_mounted_ones() -> Result<()> {
+    let package = package(BPW2, |_| false);
+    package.mark();
+    check_without_experts::<1>(&package)?;
+    check_without_experts::<2>(&package)
 }
 
 /// The vendor's checkpoint over the real protocol: every dense region as mounted, and every expert's bytes and scales, whole on

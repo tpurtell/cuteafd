@@ -27,7 +27,7 @@ use super::{
 use crate::shared::{
     experts::cache::{Boundary, PartialExpertCache},
     experts::{
-        cache::{Fitq2LayerDeviceTarget, OnlineStepDriver},
+        cache::{CardLayers, Fitq2LayerDeviceTarget, OnlineStepDriver},
         exl3::fitq2::residency_for_fitq2_layer,
         rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     },
@@ -1226,7 +1226,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
             )?;
             assert_eq!(partial.has_online(), mode == "on");
             rig.backend.host().recorded = None;
-            rig.backend.host().onboard = BTreeSet::new();
+            rig.backend.host().onboard = CardLayers::new(BTreeSet::new(), None);
             rig.backend.host().install_test_partial_cache(partial);
 
             // Seed route IDs `[0, 1, ..., experts-1]` on decode wave 0 & prefill wave 1:
@@ -2420,7 +2420,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
         )?;
         let obs = partial.observer().context("online observer missing")?;
         rig.backend.host().recorded = None;
-        rig.backend.host().onboard = BTreeSet::new();
+        rig.backend.host().onboard = CardLayers::new(BTreeSet::new(), None);
         rig.backend.host().install_test_partial_cache(partial);
 
         let wire_row = cfg.hidden + cfg.hidden / 32;

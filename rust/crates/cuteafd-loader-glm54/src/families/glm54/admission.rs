@@ -233,6 +233,7 @@ fn gather_with(request: &FactsRequest<'_>, mtp: Option<usize>) -> Result<Glm54In
         static_expert_cache: None,
         partial_expert_cache: None,
         dmabuf_kv: request.kv_tier.uses_spark(),
+        record_scratch: None,
     };
     if let Some(depth) = mtp { inputs.plan_mtp(launch, depth)?; }
     Ok(inputs)

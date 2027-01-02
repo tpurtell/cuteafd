@@ -493,7 +493,7 @@ mod tests {
     fn shared_prefill_policy_matches_planner_and_runtime_admission() -> Result<()> {
         use cuteafd_loader::plan::testing;
         use cuteafd_loader_kimi_k3::families::kimi_k3::allocation;
-        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         let snapshot = tempfile::tempdir()?;
         testing::write_kimi_snapshot(snapshot.path(), true);
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
