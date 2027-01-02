@@ -1843,6 +1843,20 @@ def test_i1_g9_requires_post_evict_to_after_host_restore_delta(tmp_path: Path):
         srv.server_close()
 
 
+def test_thermal_missing_busy_stats_keep_window_clocks_separate():
+    mod = load_module()
+    payload = make_clean_thermal_payload()
+    gpu = payload["window"]["gpus"][0]
+    del gpu["busy"]
+    gpu["sm_clock_mhz"] = {"min": 2782.0, "mean": 2786.0}
+    gpu["interval"]["sm_clock_mean_mhz"] = 2785.1
+    row = mod.evaluate_thermal_window(payload)["gpus"][0]
+    assert row["busy_fraction"] is None
+    assert row["busy_sm_clock_mean_mhz"] is None and row["busy_sm_clock_min_mhz"] is None
+    assert (row["sm_clock_min_mhz"], row["sm_clock_mean_mhz"]) == (2782.0, 2786.0)
+    assert row["interval_sm_clock_mean_mhz"] == 2785.1
+
+
 def test_i2_thermal_zero_coverage_and_missing_now_s_mark_confounded(tmp_path: Path):
     """I2: Zero/incomplete thermal coverage or missing start now_s must mark CONFOUNDED without unbounded fallback."""
     mod = load_module()
