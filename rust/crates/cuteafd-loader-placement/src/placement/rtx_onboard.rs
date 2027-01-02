@@ -217,8 +217,8 @@ pub fn routed_capacity_manifest_for(root: &std::path::Path, codebook: cuteafd_lo
         if ragged { RAGGED_EXPORT_HINT }
         else if programs.a8_decode(capacity) { " (int8 decode needs this export; EXL3_DECODE=exact keeps A16)" }
         else if programs.prefill.routed_a8(capacity) { " (int8 prefill needs this export; EXL3_PREFILL=exact keeps A16)" }
-        else { "" }))?)?;
-    codebook.check_aot_manifest(&value)?;
+        else { "" }))?).with_context(|| path.display().to_string())?;
+    codebook.check_aot_manifest(&value).with_context(|| path.display().to_string())?;
     programs.check_export_for(capacity, &value, ragged).with_context(|| path.display().to_string())?;
     Ok(value)
 }

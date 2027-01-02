@@ -244,8 +244,8 @@ fn solve_split<'a>(
         (Vec::new(), None)
     } else {
         let package = rtx_package.context("missing RTX package")?;
-        let requests = rtx_requests(view, &input, package, policy);
-        let requests = if needs_rtx_prefill(&input) { requests? } else { completed_prefill(requests) };
+        let requests = || rtx_requests(view, &input, package, policy);
+        let requests = if needs_rtx_prefill(&input) { requests()? } else { completed_prefill(package, &input, policy, requests)? };
         let decode_rtx = if input.expert_swap_boundary.is_enabled() {
             let decode_rows = usize::try_from(input.decode_rows)?;
             let policy = partial_programs(&input, policy);

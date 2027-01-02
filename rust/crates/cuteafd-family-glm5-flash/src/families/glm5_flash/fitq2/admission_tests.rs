@@ -3177,6 +3177,37 @@ fn glmf_complete_layers_bring_the_workspace_for_prefill() -> Result<()> {
         assert!(small.workspace_note().unwrap().contains("for decode: 64 rows"), "{:?}", small.workspace_note());
     }
 
+    // The plan decides like the start: a program for prefill on the card that is there and damaged refuses the launch, and so does a
+    // package with only some of them.
+    use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
+    let plan = || -> Result<Vec<String>> {
+        let report = kit.input.plan(&PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: world }, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
+            layout: Some(LayoutOptions { host_memory: Some(HOST), rtx_bytes: vec![card], spark_bytes: 110 << 30, decode_graphs: true,
+                force_gpu_embedding: true, glmf_drafter_disabled: true, decode_rows: 64, pool_tokens: Some(262_144), workspace_manifest: Some(kit.manifest()),
+                fitq_prefill: "core:exact".parse().unwrap(), // the kit has no INT8 core
+                onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)), expert_swap_boundary: ExpertSwapBoundary::Static,
+                ..Default::default() }),
+            ..Default::default()
+        })?;
+        ensure!(report.placement_supported, "{:?}", report.hints);
+        Ok(report.memory_layout.context("no layout")?.notes)
+    };
+    let refusals = || [admit(ExpertSwapBoundary::Static, card, None).map(|_| ()), plan().map(|_| ())].map(|launch| launch.map_err(|why| format!("{why:#}")));
+    let refused = |what: &str| for refusal in refusals() { assert!(refusal.as_ref().is_err_and(|why| why.contains(what)), "{what}: {refusal:?}") };
+    let of_cache = |notes: Vec<String>| notes.into_iter().filter(|note| note.contains("expert workspace on each card")).collect::<Vec<_>>();
+    assert!(of_cache(plan()?)[0].contains("for prefill: "), "{:?}", plan());
+    let export = kit.package.join("m256-a8");
+    let good = std::fs::read(export.join("v41_exl3.json"))?;
+    let mut other: serde_json::Value = serde_json::from_slice(&good)?;
+    other["hidden"] = 1.into();
+    for damaged in [good[..good.len() / 2].to_vec(), serde_json::to_vec(&other)?] {
+        std::fs::write(export.join("v41_exl3.json"), damaged)?;
+        refused("m256");
+    }
+    std::fs::write(export.join("v41_exl3.json"), good)?;
+    for refusal in refusals() { refusal.unwrap(); }
+
     // A card whose package has no INT8 prefill keeps the plan for decode, with the same experts in all but the last of a layer.
     for entry in std::fs::read_dir(&kit.package)? {
         let entry = entry?;
@@ -3185,6 +3216,10 @@ fn glmf_complete_layers_bring_the_workspace_for_prefill() -> Result<()> {
     let decodes = admit(ExpertSwapBoundary::Static, card, None)?;
     assert_eq!(sizes(&decodes), (CacheWorkspace::Decode, args.program_decode_rows(), Policy::Exact, Vec::new()));
     assert!(decodes.static_expert_cache.unwrap().plan.layers.iter().all(|layer| layer.resident_count == cfg.experts - 1));
+    assert!(of_cache(plan()?)[0].contains("for decode: 64 rows"), "{:?}", plan());
+    // One of several is a broken build.
+    std::fs::create_dir(&export)?;
+    refused("-a8");
     Ok(())
 }
 

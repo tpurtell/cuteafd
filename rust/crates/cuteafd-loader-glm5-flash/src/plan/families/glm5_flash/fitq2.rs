@@ -265,13 +265,16 @@ pub fn partial_programs(input: &crate::placement::families::glm5_flash::GlmfInpu
     if needs_rtx_prefill(input) { policy } else { RoutedPrograms { prefill: Policy::Exact, ..policy } }
 }
 
-/// What the card needs to prefill a layer that the expert cache completes, where none is pinned. Nothing if the package
-/// can't prefill there: then every layer leaves an expert to the Sparks.
-pub fn completed_prefill<T: Default>(requests: Result<T>) -> T {
-    requests.unwrap_or_else(|why| {
-        tracing::info!("GLM Flash: the expert cache completes no layer, because the card can't prefill one: {why:#}");
-        T::default()
-    })
+/// The `requests` of a card that prefills the layers which the expert cache completes, where none is pinned. Nothing if the
+/// package has no programs for that: then every layer leaves an expert to the Sparks. Programs that are there and can't be
+/// used refuse the launch.
+pub fn completed_prefill<T: Default>(package: &Path, input: &crate::placement::families::glm5_flash::GlmfInputs<'_>, policy: RoutedPrograms,
+    requests: impl FnOnce() -> Result<T>) -> Result<T> {
+    let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows).try_into()?;
+    if fitq_bank::bank_prefills(package, cuteafd_core::ExpertGeometry::GLM5_FLASH, (policy, rows),
+        (partial_programs(input, policy), input.decode_rows.try_into()?))? { return requests(); }
+    tracing::info!("GLM Flash: the expert cache completes no layer, because {} has no programs to prefill one on the card", package.display());
+    Ok(T::default())
 }
 
 /// Where a launch with Sparks may put its expert layers.
@@ -466,7 +469,7 @@ pub fn admit(
     }
     let mut rtx_whole = rtx(view, &input, &package, policy, needs_rtx_prefill)?;
     if !needs_rtx_prefill && input.expert_swap_boundary.is_enabled() {
-        rtx_whole.requests = completed_prefill(rtx(view, &input, &package, policy, true).map(|rtx| rtx.requests));
+        rtx_whole.requests = completed_prefill(&package, &input, policy, || Ok(rtx(view, &input, &package, policy, true)?.requests))?;
     }
     let rtx = rtx_whole;
     let decode_rtx = if input.expert_swap_boundary.is_enabled() {

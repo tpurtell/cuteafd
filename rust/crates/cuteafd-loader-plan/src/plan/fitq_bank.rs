@@ -131,6 +131,25 @@ pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capa
     programs.prefill()
 }
 
+/// Whether a card's layout holds the programs for prefill that it doesn't decode with. `prefill` and `decode` are the card's programs
+/// and rows with and without prefill. False if it has none of them. Only some are a broken build, which is refused like in
+/// [`bank_ships_a8`], and so is, by whoever reads it, a program that is there and can't be used.
+pub fn bank_prefills(dir: &Path, geometry: ExpertGeometry, prefill: (RoutedPrograms, usize), decode: (RoutedPrograms, usize)) -> Result<bool> {
+    let exports = |(programs, rows): (RoutedPrograms, usize)| -> Result<Vec<String>> {
+        Ok(programs.capacities(Exl3RowPolicy::for_geometry(geometry), rows)?.into_iter().filter(|&capacity| capacity > ROUTED_DECODE_ROWS)
+            .map(|capacity| programs.export(capacity)).collect())
+    };
+    let decode = exports(decode)?;
+    let (mut found, mut missing) = (false, Vec::new());
+    for export in exports(prefill)?.into_iter().filter(|export| !decode.contains(export)) {
+        let path = dir.join(export);
+        if path.try_exists().with_context(|| path.display().to_string())? { found = true } else { missing.push(path.display().to_string()) }
+    }
+    ensure!(!found || missing.is_empty(), "this build has only some of the programs that the card needs to prefill experts: {} is missing",
+        missing.join(", "));
+    Ok(missing.is_empty())
+}
+
 /// The INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]) in one layout.
 pub fn bank_a8_decode(layout_root: &Path, capacities: &[u32]) -> Result<Int8Programs> {
     let mut programs = Int8Programs::default();

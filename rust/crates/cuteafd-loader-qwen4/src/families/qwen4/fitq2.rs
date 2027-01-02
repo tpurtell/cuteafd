@@ -2643,20 +2643,29 @@ pub fn verify_program_bank_with_draft_and_swap(
         "Qwen4 MoE FITQ 2.0 program bank verified zero RTX/Spark routed manifests",
     )?;
 
-    // The expert cache may complete layers, which then prefill like pinned ones. Where the installed programs can't do that, it
-    // completes none, which is no reason to refuse the launch.
+    // The expert cache may complete layers, which then prefill like pinned ones. Where the package has no programs for that, it
+    // completes none, which is no reason to refuse the launch. Programs that are there and can't be used are one.
     let card_prefill = if topology.onboard_layers > 0 {
         Some(resolved_prefill.rtx_routed)
     } else if check_rtx_routed {
         let pinned = Qwen4Fitq2Topology { onboard_layers: 1, ..topology.clone() };
-        let prefill = || -> Result<Policy> {
-            let prefill = resolve_bank_prefill_policy(catalog, &pinned, Some(&pkg_root), &capacities, request, spark_reply)?.rtx_routed;
+        let wanted = resolve_prefill_policy(catalog, &pinned, request, true, true, spark_reply)?.rtx_routed;
+        // `auto` takes 16 bits where the package has no INT8 prefill.
+        let choices = if request.routed() == Request::Auto { vec![wanted, Policy::Exact] } else { vec![wanted] };
+        let mut card_prefill = None;
+        for prefill in choices {
+            let programs = pinned.routed_programs(catalog.routed, prefill);
+            if !fitq_bank::bank_prefills(&rtx_dir, ExpertGeometry::QWEN4_MOE, (programs, topology.bound_rows()), (rtx_programs, rtx_rows))? { continue; }
             let mut tile_order = resolved_tile_order;
             rtx_layout.check_bank(&rtx_dir, &capacities, prefill, &mut tile_order)?;
-            check_rtx_programs(pinned.routed_programs(catalog.routed, prefill), topology.bound_rows(), &mut tile_order)?;
-            Ok(prefill)
-        };
-        prefill().inspect_err(|why| tracing::info!("Qwen4 MoE: the expert cache completes no layer, because the card can't prefill one: {why:#}")).ok()
+            check_rtx_programs(programs, topology.bound_rows(), &mut tile_order)?;
+            card_prefill = Some(prefill);
+            break;
+        }
+        if card_prefill.is_none() {
+            tracing::info!("Qwen4 MoE: the expert cache completes no layer, because {} has no programs to prefill one on the card", rtx_dir.display());
+        }
+        card_prefill
     } else { None };
 
     Ok(ProgramBankVerification {

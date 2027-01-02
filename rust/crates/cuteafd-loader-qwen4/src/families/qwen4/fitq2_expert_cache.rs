@@ -1696,8 +1696,25 @@ mod tests {
         let cache = exact.partial_expert_cache.unwrap();
         assert_eq!((bank.card_prefill, cache.workspace_rows, cache.card_workspace), (Some(Policy::Exact), most_rows, workspace(most_rows, Policy::Exact)?));
 
-        // Without the INT8 programs for prefill units, a launch that names INT8 completes no layer. That refuses nothing.
+        // A program for prefill on the card that is there and damaged refuses the launch, and so does a package with only some of them.
         let package = package_root_beside(&manifest, &catalog.package_name())?.join(topology(0)?.rtx_partition(&catalog.geometry, 0)?.layout_name);
+        let refusal = |request| admit(0, ExpertSwapBoundary::Static, card, None, request).map(|_| ()).map_err(|why| format!("{why:#}"));
+        let name = format!("m{}-a8", topology(0)?.bound_capacities()?.last().context("no capacity")?);
+        let (export, aside) = (package.join(&name), kit.path().join("aside"));
+        let good = std::fs::read(export.join("v41_exl3.json"))?;
+        let mut other: serde_json::Value = serde_json::from_slice(&good)?;
+        other["hidden"] = 1.into();
+        for damaged in [good[..good.len() / 2].to_vec(), serde_json::to_vec(&other)?] {
+            std::fs::write(export.join("v41_exl3.json"), damaged)?;
+            for request in [Request::Auto, Request::Int8] { assert!(refusal(request).unwrap_err().contains(&name), "{:?}", refusal(request)); }
+            refusal(Request::Exact).unwrap();
+        }
+        std::fs::write(export.join("v41_exl3.json"), good)?;
+        std::fs::rename(&export, &aside)?;
+        for request in [Request::Auto, Request::Int8] { assert!(refusal(request).unwrap_err().contains("only some"), "{:?}", refusal(request)); }
+        std::fs::rename(&aside, &export)?;
+
+        // Without the INT8 programs for prefill units, a launch that names INT8 completes no layer. That refuses nothing.
         for entry in std::fs::read_dir(package)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().ends_with("-a8") { std::fs::remove_dir_all(entry.path())?; }
