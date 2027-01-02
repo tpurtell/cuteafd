@@ -62,6 +62,7 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug)]
 struct Live {
+    pinned_unchanged: Option<i32>,
     key: Key,
     bytes: usize,
     carveout_pad: usize,
@@ -522,6 +523,25 @@ pub fn release_unclaimed_bytes(space: Space, device: i32, owner: MeasuredOwner, 
     }
 }
 
+pub(crate) fn mark_pinned_unchanged(ptr: usize, device: i32) {
+    if let Some(live) = state().lock().unwrap_or_else(|e| e.into_inner()).live.get_mut(&ptr) {
+        live.pinned_unchanged = Some(device);
+    }
+}
+
+/// Count registrations only when every retained pinned backing had identical
+/// physical samples across registration on this device. Unmeasured backings,
+/// including native allocations, keep the full forecast in reconciliation.
+pub fn unchanged_pinned_registrations(device: i32) -> Option<usize> {
+    let state = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0;
+    for (_, live) in state.held_allocations().filter(|(_, live)| live.key.space == Space::Pinned) {
+        if live.pinned_unchanged != Some(device) { return None; }
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
 #[track_caller]
 pub(crate) fn record_alloc(space: Space, device: i32, ptr: usize, bytes: usize, tag: Tag) {
     record_backing(space, device, ptr, bytes, 0, None, None, tag);
@@ -596,7 +616,7 @@ fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, carveout_
     if carveout_pad > 0 {
         *state.carveout_pad.entry(device).or_default() += carveout_pad;
     }
-    if let Some(previous) = state.live.insert(ptr, Live { key, bytes, carveout_pad, endpoint, name, site, native_site }) {
+    if let Some(previous) = state.live.insert(ptr, Live { key, bytes, carveout_pad, endpoint, name, site, native_site, pinned_unchanged: None }) {
         // A pointer reused without a recorded free (freed outside the library).
         release(&mut state, previous);
         audit_event(&mut state, AllocationEvent::UnobservedRelease(AllocationRecord {
@@ -1142,6 +1162,27 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_registration_witness_requires_complete_live_device_coverage() {
+        let _ledger = test_guard();
+        let ptr = 0x7982_0000_0000usize;
+        let device = 99102;
+        assert_eq!(unchanged_pinned_registrations(device), None);
+        record_alloc(Space::Pinned, -1, ptr, 64, TEST);
+        assert_eq!(unchanged_pinned_registrations(device), None);
+        mark_pinned_unchanged(ptr, device);
+        assert_eq!(unchanged_pinned_registrations(device), Some(1));
+        assert_eq!(unchanged_pinned_registrations(device + 1), None);
+        record_alloc(Space::Pinned, -1, ptr + 128, 64, TEST);
+        assert_eq!(unchanged_pinned_registrations(device), None);
+        record_released(ptr + 128);
+        assert_eq!(unchanged_pinned_registrations(device), Some(1));
+        record_released(ptr);
+        record_alloc(Space::Pinned, -1, ptr, 64, TEST);
+        assert_eq!(unchanged_pinned_registrations(device), None);
+        record_released(ptr);
+    }
 
     #[test]
     fn current_bytes_tracks_replacement_free_and_device_space_independently() {

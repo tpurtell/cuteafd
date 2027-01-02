@@ -3,6 +3,9 @@
 //! No size is computed here that the engine computes too: buffers come from [`CacheLayout`], [`MarkLayout`],
 //! [`StepLayout`] and [`ContextLayout`], weights and scratch from [`Launch`], the drafter's from [`LoopDrafter`].
 //! The names of the owners are those the engine reports its allocations under.
+mod record_scratch;
+pub use record_scratch::RecordScratchPlan;
+
 use super::{
     cache::bms_banks,
     dense::DenseCore,
@@ -274,6 +277,7 @@ pub struct Glm54Inputs {
     /// True when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable KV/index allocations
     /// (`DMABUF_AFFINE_OVERALLOC_BYTES` per KV/index backing, `other_bytes == 0`; `false` when `off|host-ddr5`).
     pub dmabuf_kv: bool,
+    pub(super) record_scratch: Option<RecordScratchPlan>,
 }
 
 /// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
@@ -595,6 +599,11 @@ impl Glm54Inputs {
         add(format!("glm54.scratch.{gpu}"), location, self.program_scratch as usize, Category::Workspace,
             "scratch of the attention, indexer and loop programs");
 
+        if let Some(scratch) = self.record_scratch() {
+            add(RecordScratchPlan::id(gpu), location, scratch.raw, Category::Workspace,
+                "Spark KV compact staging and loop-retained scatter banks");
+        }
+
         // Snapshots of the window.
         let mark = MarkLayout::new(&self.cfg, self.gpus()).bytes().map_err(refusal)?;
         add(format!("glm54.cache.{gpu}.marks"), location, mark.checked_mul(self.mark_slots).ok_or(Refusal::Overflow("GLM-5.4 marks"))?,
@@ -774,6 +783,7 @@ impl Glm54Inputs {
     }
 
     fn check(&self, request: &Request) -> Result<(), Refusal> {
+        self.check_record_scratch().map_err(refusal)?;
         let (gpus, counts) = (self.gpus(), self.routed.len() + 1);
         let by_card = [self.dense.cards.len(), self.steps.len(), self.code.len(), self.graph_reserve.len(), self.card_experts.arenas.len()];
         if !matches!(gpus, 1 | 2) || by_card.iter().any(|&len| len != gpus) || self.contexts.len() != if gpus == 2 { 2 } else { 0 }

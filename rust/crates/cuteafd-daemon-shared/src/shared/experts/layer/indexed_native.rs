@@ -2,9 +2,9 @@
 //! NVFP4 use the same ordered route ABI. W4A4 uses the translated ID for
 //! both packed matrix pairs and all four per-expert calibration vectors.
 //! The logical IDs remain intact for transport, accounting and the next epoch.
-use super::super::cache::nvfp4_repack::{sizes, Nvfp4Planes};
+use super::super::cache::nvfp4_repack::{executor::resident_width, sizes, Nvfp4Planes};
 use super::{ExpertFormat, ExpertWeights};
-use crate::shared::memory::device::Stream;
+use crate::shared::memory::device::{Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::{
@@ -89,6 +89,55 @@ fn check_nvfp4(
 }
 
 impl ExpertWeights<'_> {
+    /// Export the eight native slices for a transfer. Retain the resident
+    /// owner and its read epoch until all reads are fenced.
+    pub fn nvfp4_slot(&self, device: Device<'_>, slot: usize) -> Result<Nvfp4Planes> {
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let (planes, slots) = self.nvfp4_planes()?;
+        ensure!(
+            device.id >= 0 && slot < slots && slots <= geometry.experts as usize,
+            "invalid NVFP4 slot"
+        );
+        let strides = sizes(geometry.hidden as usize, resident_width(self.layer)?)?;
+        for (p, stride) in planes.iter().zip(strides) {
+            ensure!(
+                std::ptr::eq(p.library, device.library),
+                "wrong NVFP4 library"
+            );
+            check_buffer(p.buffer, stride, slots, device.id)?;
+        }
+        Ok(std::array::from_fn(|i| {
+            let b = planes[i].buffer;
+            CuteafdDeviceBuffer {
+                ptr: b.ptr.wrapping_byte_add(slot * strides[i]),
+                bytes: strides[i],
+                ..b
+            }
+        }))
+    }
+
+    fn nvfp4_planes(&self) -> Result<([&super::ResidentPlane<'_>; 8], usize)> {
+        ensure!(
+            self.format == ExpertFormat::Nvfp4,
+            "expected NVFP4 resident weights"
+        );
+        let side = self.nvfp4.as_ref().context("missing NVFP4 calibration")?;
+        let [w13, s13, w2, s2] = &self.buffers;
+        Ok((
+            [
+                w13,
+                s13,
+                w2,
+                s2,
+                &side.alphas,
+                &side.down_alphas,
+                &side.input_scales,
+                &side.down_input_scales,
+            ],
+            self.experts,
+        ))
+    }
+
     /// Enqueue one decode or prefill launch into the kernel's ordered routes
     /// (tensor 41). Scratch, hidden (0) and routing weights (2) are already
     /// bound. The physical route workspace is private to this lane.
@@ -124,27 +173,18 @@ impl ExpertWeights<'_> {
                 let (_, planes) = self.export_planes().context("expected flat MXFP4 planes")?;
                 check_planes(info, width, self.experts, stream.device.id, planes)?;
             }
-            (ExpertFormat::Nvfp4, Some(side), V41ExpertOutputKind::Bf16Routes) => {
+            (ExpertFormat::Nvfp4, Some(_), V41ExpertOutputKind::Bf16Routes) => {
                 ensure!(
                     !kernel.nvfp4_shared_input()?,
                     "indexed W4A4 requires per-expert input scales"
                 );
-                let [w13, s13, w2, s2] = self.buffers.each_ref().map(|p| p.buffer);
+                let (planes, slots) = self.nvfp4_planes()?;
                 check_nvfp4(
                     info,
                     width,
-                    self.experts,
+                    slots,
                     stream.device.id,
-                    [
-                        w13,
-                        s13,
-                        w2,
-                        s2,
-                        side.alphas.buffer,
-                        side.down_alphas.buffer,
-                        side.input_scales.buffer,
-                        side.down_input_scales.buffer,
-                    ],
+                    planes.map(|p| p.buffer),
                 )?;
             }
             _ => anyhow::bail!("incompatible indexed native weights or output kind"),

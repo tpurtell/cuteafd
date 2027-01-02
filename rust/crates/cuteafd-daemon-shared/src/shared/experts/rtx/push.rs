@@ -242,26 +242,27 @@ pub fn receive_tp2<'a>(
     checked: &CheckedPlan, rank: usize, client: &cuteafd_loader_placement::push_load::PushClient,
     stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials, slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
-    receive_rank::<NoDense>(device, Some((catalog, plan, checked)), None, rank, client, stream, credentials,
+    receive_rank::<NoOperands>(device, Some((catalog, plan, checked)), None, rank, client, stream, credentials,
         slots, slot_bytes)
 }
 
-/// No dense operands on this rank (families whose dense weights load by mount).
-pub struct NoDense;
-impl PushDestination for NoDense {
+/// A part of a rank that receives nothing: its experts when they are all elsewhere, or its dense operands
+/// (families whose dense weights load by mount).
+pub struct NoOperands;
+impl PushDestination for NoOperands {
     type Delivered = ();
     fn belongs_to(&self, _: crate::shared::memory::device::Device<'_>) -> bool { true }
     fn logical_bytes(&self) -> usize { 0 }
     fn device_bytes(&self) -> usize { 0 }
-    fn check_fragment(&self, _: u64, _: u64) -> Result<()> { anyhow::bail!("no dense operands on this rank") }
+    fn check_fragment(&self, _: u64, _: u64) -> Result<()> { anyhow::bail!("no operands in this part of the rank") }
     fn destination(&self, _: usize, _: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
-        anyhow::bail!("no dense operands on this rank")
+        anyhow::bail!("no operands in this part of the rank")
     }
     fn inspect_device_fragment(&mut self, _: u64, _: &[u8]) -> Result<()> {
-        anyhow::bail!("no dense operands on this rank")
+        anyhow::bail!("no operands in this part of the rank")
     }
-    fn copy_validation(&mut self, _: u64, _: &[u8]) -> Result<()> { anyhow::bail!("no dense operands on this rank") }
-    fn copied(&mut self, _: u64, _: u64) -> Result<()> { anyhow::bail!("no dense operands on this rank") }
+    fn copy_validation(&mut self, _: u64, _: &[u8]) -> Result<()> { anyhow::bail!("no operands in this part of the rank") }
+    fn copied(&mut self, _: u64, _: u64) -> Result<()> { anyhow::bail!("no operands in this part of the rank") }
     fn done(self) -> Result<()> { Ok(()) }
 }
 
@@ -365,8 +366,9 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
             (Some(arena), Some(DenseRank { destination, base })) =>
                 Some(push_consumer::consume(device, Combined::new(destination, base, arena)?, ring, joined, slots)?),
             (Some(arena), None) => Some(push_consumer::consume(device, arena, ring, joined, slots)?),
-            (None, Some(DenseRank { destination, .. })) => {
-                push_consumer::consume(device, destination, ring, joined, slots)?;
+            // The plan puts the staged bytes at `base` here too, which may lie past the end of the device bytes.
+            (None, Some(DenseRank { destination, base })) => {
+                push_consumer::consume(device, Combined::new(destination, base, NoOperands)?, ring, joined, slots)?;
                 None
             }
             (None, None) => unreachable!("checked above"),

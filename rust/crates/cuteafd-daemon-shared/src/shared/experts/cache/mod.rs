@@ -65,7 +65,7 @@ use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::formats::fitq2::routed_shard;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
@@ -332,14 +332,14 @@ pub enum RepackStartError {
 
 /// Abstract asynchronous GPU repack backend (hardware DMA in production; deterministic mock in
 /// pure-CPU tests).
-pub trait RepackExecutor {
+pub trait RepackExecutor<P = Fitq2RepackPlan> {
     /// Start asynchronous repack copies for `plan` from staging `slot` at byte `slot_offset`.
     /// Returns a fence identifier polled via non-blocking [`Self::poll_repack`].
     fn start_repack(
         &mut self,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &P,
     ) -> std::result::Result<u64, RepackStartError>;
 
     /// Start asynchronous repack copies on logical `card` (`0..CARDS`). Single-card executors
@@ -349,7 +349,7 @@ pub trait RepackExecutor {
         card: usize,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &P,
     ) -> std::result::Result<u64, RepackStartError> {
         if card == 0 {
             self.start_repack(slot, slot_offset, plan)
@@ -429,15 +429,58 @@ impl<'a> RepackOwnerHold<'a> {
     }
 }
 
+/// One format per executor. The cache owns streams, event lifetimes and quarantine.
+/// A backend validates the move before launch, and may check asynchronous status
+/// only once the slot event has completed.
+pub(crate) trait CardRepack {
+    type Plan;
+    fn pull_bytes(plan: &Self::Plan, rank: usize, world: usize) -> Result<usize>;
+    fn prepare<'b>(
+        &'b mut self,
+        device: Device<'b>,
+        staging: CuteafdDeviceBuffer,
+        slot: usize,
+        plan: &'b Self::Plan,
+    ) -> Result<impl FnOnce(*mut c_void) -> Result<()> + 'b>;
+    fn complete(&self, _slot: usize) -> Result<()> { Ok(()) }
+}
+
+impl CardRepack for BTreeMap<usize, Fitq2LayerDeviceTarget> {
+    type Plan = Fitq2RepackPlan;
+
+    fn pull_bytes(plan: &Self::Plan, rank: usize, world: usize) -> Result<usize> {
+        ensure!(
+            plan.target_world == world && plan.target_rank == rank,
+            "repack plan rank {}/{} disagrees with card {rank}/{world}",
+            plan.target_rank, plan.target_world
+        );
+        Ok(plan.total_pull_bytes)
+    }
+
+    fn prepare<'b>(
+        &'b mut self,
+        device: Device<'b>,
+        staging: CuteafdDeviceBuffer,
+        _slot: usize,
+        plan: &'b Self::Plan,
+    ) -> Result<impl FnOnce(*mut c_void) -> Result<()> + 'b> {
+        let target = self.get(&plan.layer_id)
+            .with_context(|| format!("missing Fitq2LayerDeviceTarget for layer {}", plan.layer_id))?;
+        // SAFETY: the executor retains the leased source and destination owners
+        // through completion and invokes the closure on this card's stream.
+        Ok(move |stream| unsafe { plan.enqueue_gpu(device.library, staging, target, stream) })
+    }
+}
+
 /// Per-card construction parameters for [`GpuRepackExecutor::new_multi_card`].
-pub struct GpuCardRepackSpec<'a> {
+pub struct GpuCardRepackSpec<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
     pub device_id: i32,
     pub area: Option<AreaLease<'a>>,
     pub dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
-    pub targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+    pub targets: T,
 }
 
-struct GpuCardRepack<'a> {
+struct GpuCardRepack<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
     library: &'a NativeLibrary,
     device_id: i32,
     repack_stream: *mut c_void,
@@ -448,28 +491,16 @@ struct GpuCardRepack<'a> {
     /// Retains both `experts/pull-area` AND owning destination weight-arena handles until
     /// `repack_stream` is proven quiescent in `Drop`.
     owners: Option<RepackOwnerHold<'a>>,
-    targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
+    targets: Option<T>,
+    busy: Vec<bool>,
 }
 
-impl<'a> GpuCardRepack<'a> {
+impl<'a, T> GpuCardRepack<'a, T> {
     fn new(
         library: &'a NativeLibrary,
-        spec: GpuCardRepackSpec<'a>,
+        spec: GpuCardRepackSpec<'a, T>,
         slot_count: usize,
     ) -> Result<Self> {
-        ensure!(
-            spec.targets.is_empty() || !spec.dest_owners.is_empty(),
-            "GpuRepackExecutor card {} requires owning destination weight-arena handles whenever targets are present",
-            spec.device_id
-        );
-        for (&layer_id, target) in &spec.targets {
-            ensure!(
-                target.descriptor_map.device_id == spec.device_id,
-                "GpuRepackExecutor card {} layer {layer_id} target sits on device {}",
-                spec.device_id,
-                target.descriptor_map.device_id
-            );
-        }
         let dev = Device {
             library,
             id: spec.device_id,
@@ -500,7 +531,8 @@ impl<'a> GpuCardRepack<'a> {
             slot_events,
             slot_timers: Vec::new(),
             owners: Some(RepackOwnerHold::new(spec.area, spec.dest_owners)),
-            targets: spec.targets,
+            targets: Some(spec.targets),
+            busy: vec![false; slot_count],
         };
         if trace::get().is_some() {
             // Each handle belongs to `card` at once, so a later failure destroys it on `dev`.
@@ -524,7 +556,7 @@ impl<'a> GpuCardRepack<'a> {
     }
 }
 
-impl Drop for GpuCardRepack<'_> {
+impl<T> Drop for GpuCardRepack<'_, T> {
     fn drop(&mut self) {
         // Drain all async repacks on this card's device before releasing events, stream, pull area
         // lease, and destination weight-arena owners. On unproven drain, permanently retain BOTH
@@ -539,6 +571,8 @@ impl Drop for GpuCardRepack<'_> {
             .take()
             .map_or(drained.is_ok(), |owners| owners.finish(drained));
         if !owners_released {
+            // Native backends may own weights and status buffers used by queued DMA.
+            std::mem::forget(self.targets.take());
             return;
         }
         let _ = dev.run(|| {
@@ -553,11 +587,11 @@ impl Drop for GpuCardRepack<'_> {
     }
 }
 
-/// Production GPU repack executor running async `copy_d2d_async` + `copy_d2d_2d_async` on each
+/// Production GPU repack executor running asynchronous copies or native kernels on each
 /// card's dedicated non-blocking `repack_stream` (`1..=2` RTX cards) with one ordering event per
 /// staging slot per card.
-pub struct GpuRepackExecutor<'a> {
-    cards: Vec<GpuCardRepack<'a>>,
+pub struct GpuRepackExecutor<'a, T = BTreeMap<usize, Fitq2LayerDeviceTarget>> {
+    cards: Vec<GpuCardRepack<'a, T>>,
     next_fence_id: u64,
     active_fences: BTreeMap<u64, (usize, usize)>,
 }
@@ -593,6 +627,39 @@ impl<'a> GpuRepackExecutor<'a> {
         specs: Vec<GpuCardRepackSpec<'a>>,
         slot_count: usize,
     ) -> Result<Self> {
+        for spec in &specs {
+            ensure!(
+                spec.targets.is_empty() || !spec.dest_owners.is_empty(),
+                "GpuRepackExecutor card {} requires owning destination weight-arena handles whenever targets are present",
+                spec.device_id
+            );
+            for (&layer_id, target) in &spec.targets {
+                ensure!(
+                    target.descriptor_map.device_id == spec.device_id,
+                    "GpuRepackExecutor card {} layer {layer_id} target sits on device {}",
+                    spec.device_id,
+                    target.descriptor_map.device_id
+                );
+            }
+        }
+        Self::from_cards(library, specs, slot_count)
+    }
+
+    pub fn target(&self, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
+        self.target_on_card(0, layer_id)
+    }
+
+    pub fn target_on_card(&self, card: usize, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
+        self.cards.get(card)?.targets.as_ref()?.get(&layer_id)
+    }
+}
+
+impl<'a, T> GpuRepackExecutor<'a, T> {
+    pub(crate) fn from_cards(
+        library: &'a NativeLibrary,
+        specs: Vec<GpuCardRepackSpec<'a, T>>,
+        slot_count: usize,
+    ) -> Result<Self> {
         ensure!(slot_count > 0, "GpuRepackExecutor requires slot_count > 0");
         ensure!(
             !specs.is_empty() && specs.len() <= CARDS,
@@ -614,14 +681,6 @@ impl<'a> GpuRepackExecutor<'a> {
         self.cards.len()
     }
 
-    pub fn target(&self, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
-        self.target_on_card(0, layer_id)
-    }
-
-    pub fn target_on_card(&self, card: usize, layer_id: usize) -> Option<&Fitq2LayerDeviceTarget> {
-        self.cards.get(card)?.targets.get(&layer_id)
-    }
-
     /// Synchronize every card's repack stream during orderly shutdown before tearing down device arenas.
     pub fn drain_shutdown(&self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
@@ -641,12 +700,12 @@ impl<'a> GpuRepackExecutor<'a> {
     }
 }
 
-impl RepackExecutor for GpuRepackExecutor<'_> {
+impl<T: CardRepack> RepackExecutor<T::Plan> for GpuRepackExecutor<'_, T> {
     fn start_repack(
         &mut self,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &T::Plan,
     ) -> std::result::Result<u64, RepackStartError> {
         self.start_repack_on_card(0, slot, slot_offset, plan)
     }
@@ -656,21 +715,15 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         card_idx: usize,
         slot: usize,
         slot_offset: u64,
-        plan: &Fitq2RepackPlan,
+        plan: &T::Plan,
     ) -> std::result::Result<u64, RepackStartError> {
         let card_count = self.cards.len();
-        let Some(card) = self.cards.get(card_idx) else {
+        let Some(card) = self.cards.get_mut(card_idx) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "invalid repack card {card_idx} (cards={card_count})"
             )));
         };
-        if plan.target_world != card_count || plan.target_rank != card_idx {
-            return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "repack plan rank {}/{} disagrees with card {card_idx}/{card_count}",
-                plan.target_rank,
-                plan.target_world
-            )));
-        }
+        let bytes = T::pull_bytes(plan, card_idx, card_count).map_err(RepackStartError::PreEnqueue)?;
         let Some(area) = card.owners.as_ref().and_then(RepackOwnerHold::area) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "no pull area lease attached on card {card_idx}"
@@ -681,12 +734,11 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
                 "invalid repack staging slot {slot}"
             )));
         };
-        let Some(target) = card.targets.get(&plan.layer_id) else {
+        if card.busy[slot] {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
-                "missing Fitq2LayerDeviceTarget for layer {} on card {card_idx}",
-                plan.layer_id
+                "repack staging slot {slot} already in use on card {card_idx}"
             )));
-        };
+        }
         let base = area.buffer();
         if base.device_id != card.device_id {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
@@ -700,19 +752,19 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             Err(e) => return Err(RepackStartError::PreEnqueue(e.into())),
         };
         if offset
-            .checked_add(plan.total_pull_bytes)
+            .checked_add(bytes)
             .is_none_or(|end| end > base.bytes)
         {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "repack card {card_idx} pull slot {slot} [{offset}..+{}] exceeds area {}",
-                plan.total_pull_bytes,
+                bytes,
                 base.bytes
             )));
         }
         // SAFETY: checked subrange of the live leased pull area on `card.device_id`.
         let pull_slot = CuteafdDeviceBuffer {
             ptr: unsafe { base.ptr.cast::<u8>().add(offset).cast() },
-            bytes: plan.total_pull_bytes,
+            bytes,
             ..base
         };
         let timer = card
@@ -723,6 +775,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             library: card.library,
             id: card.device_id,
         };
+        let launch = card.targets.as_mut().expect("live card").prepare(dev, pull_slot, slot, plan)
+            .map_err(RepackStartError::PreEnqueue)?;
         let mut enqueued = false;
         let launch_res = dev.run(|| {
             if let Some([start, _]) = timer {
@@ -732,8 +786,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
             // Once `enqueue_gpu` starts issuing async copies, any subsequent error (including
             // `cuda_event_record` failure) MUST be treated as PostEnqueue so the caller quarantines!
             enqueued = true;
-            // SAFETY: `pull_slot` is owned by `card.owners` and `target` is live on `dev`.
-            unsafe { plan.enqueue_gpu(card.library, pull_slot, target, card.repack_stream)? };
+            card.busy[slot] = true;
+            launch(card.repack_stream)?;
             if let Some([_, end]) = timer {
                 // SAFETY: live timing event and stream on `dev`.
                 unsafe { card.library.cuda_event_record(end, card.repack_stream)? };
@@ -769,6 +823,8 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         // SAFETY: event is live on `card.device_id`.
         .run(|| unsafe { card.library.cuda_event_query(event) })?;
         if ready {
+            card.targets.as_ref().expect("live card").complete(slot)?;
+            self.cards[card_idx].busy[slot] = false;
             self.active_fences.remove(&fence_id);
         }
         Ok(ready)
@@ -794,7 +850,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
     }
 
     fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
-        let &(card_idx, _) = self
+        let &(card_idx, slot) = self
             .active_fences
             .get(&fence_id)
             .with_context(|| format!("unknown repack fence_id {fence_id}"))?;
@@ -805,6 +861,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         }
         // SAFETY: live repack stream on `card.device_id`.
         .run(|| unsafe { card.library.cuda_stream_synchronize(card.repack_stream) })?;
+        self.cards[card_idx].busy[slot] = false;
         self.active_fences.remove(&fence_id);
         Ok(())
     }
@@ -980,6 +1037,37 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     observer: Option<Arc<WaveRouteObserver>>,
     next_decision_ns: u64,
     spent: TickParts,
+}
+
+/// What a boundary does besides moving the transfers and repacks under way on.
+#[derive(Clone, Copy)]
+struct Doing<'g> {
+    /// Ready swaps and the decode sets asked for change the map, unless a round holds it.
+    commit: bool,
+    /// The decode sets are among that.
+    share: bool,
+    /// A decode step has ended: its use counts, decisions come at their interval, and swaps are watched for their worth.
+    decode: bool,
+    order: Order<'g>,
+}
+
+/// Where new swaps come from.
+#[derive(Clone, Copy)]
+enum Order<'g> {
+    Nothing,
+    Policy,
+    /// The controller's goal. Without a decode step it is followed at every boundary.
+    Goal(&'g control::Controller),
+}
+
+impl<'g> Order<'g> {
+    fn by(controller: &'g control::Controller) -> Self {
+        match (controller.allows_new_swaps(), controller.is_moving_to_goal()) {
+            (false, _) => Self::Nothing,
+            (true, false) => Self::Policy,
+            (true, true) => Self::Goal(controller),
+        }
+    }
 }
 
 /// Host nanoseconds of one tick by part, only measured under the trace.
@@ -1436,7 +1524,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     buffered,
                 );
             } else {
-                // Defer the `swap_eval_ns` watch until the next ordering tick (`allow_order = true`)
+                // Defer the `swap_eval_ns` watch until the next decode tick
                 // so prefill-only wall time is never scored as zero decode waves (#1743 / #1649).
                 self.policy.commit_swap_deferred_watch(
                     ready.layer_id,
@@ -1596,11 +1684,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit, true)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: true, share: true, decode: true, order: Order::Policy })
     }
 
-    /// Non-blocking mid-round transfer pump (`allow_commit = false`): advances `#1518` pulls into
+    /// Non-blocking mid-round transfer pump, which commits nothing: advances `#1518` pulls into
     /// async GPU repacks, releases staging slots of completed repacks into [`Self::ready_commits`],
     /// reclaims strictly-older retired bundles, and launches new `#1518` pulls WITHOUT ever
     /// mutating `MasterResidentTable` or advancing `global_epoch`.
@@ -1613,10 +1700,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, false, true)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: false, share: true, decode: true, order: Order::Policy })
     }
 
-    /// Non-blocking transfer landing (`allow_order = false`, `#1743` / `#1649`): polls finished
+    /// Non-blocking transfer landing (no decode step, `#1743` / `#1649`): polls finished
     /// step/repack fences, advances already-ordered `#1518` pulls and async GPU repacks, frees
     /// staging slots, and commits ready swaps when unpinned, WITHOUT ingesting decode route
     /// deltas, starting or maturing decode swap watches (watches for swaps committed here start on
@@ -1629,8 +1716,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, None, is_step_complete, allow_commit, false)
+        self.tick_inner(now_ns, None, is_step_complete, Doing { commit: true, share: true, decode: false, order: Order::Nothing })
     }
 
     /// When to land again although no transfer has ended: for a repack that runs, and when the quarantine of a cancelled transfer
@@ -1642,6 +1728,73 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 Some(Duration::from_nanos((since_ns + self.cancelling_quarantine_ns).saturating_sub(now_ns)).max(REPACK_LOOK)),
             _ => None,
         }).min()
+    }
+
+    /// When to look again for a swap that could not be ordered, although nothing rings then: the pace of a measurement allows the next
+    /// one, the wait after a failed transfer ends, or the last step lets go of the slots it may still read.
+    pub fn order_again(&self, now_ns: u64) -> Option<Duration> {
+        if self.transport_down { return None; }
+        // Before that none of the others helps.
+        if let Some(at) = self.next_order_ns.filter(|&at| at > now_ns) { return Some(Duration::from_nanos(at - now_ns).max(REPACK_LOOK)); }
+        let cooled = self.policy.next_cooled_ns(now_ns).map(|at| Duration::from_nanos(at - now_ns).max(REPACK_LOOK));
+        let read = (self.master.retiring_count() > 0 && !self.is_map_pinned()).then_some(REPACK_LOOK);
+        cooled.into_iter().chain(read).min()
+    }
+
+    /// The experts on the card, per layer.
+    fn residents(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        self.master.layers().map(|(&layer, state)| (layer, state.resident_experts().into_iter().collect())).collect()
+    }
+
+    /// [`Self::residents`] once every swap under way that is not being given up has changed the map.
+    fn projected_residents(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut map = self.residents();
+        let ready = self.ready_commits.iter().map(|swap| (swap.layer_id, swap.promote_expert, swap.evict_expert));
+        let moving = self.slot_transfers.iter().flatten().filter(|swap| !swap.aborting)
+            .map(|swap| (swap.layer_id, swap.promote_expert, swap.evict_expert));
+        for (layer, promote, evict) in ready.chain(moving) {
+            if let Some(residents) = map.get_mut(&layer) {
+                residents.remove(&evict);
+                residents.insert(promote);
+            }
+        }
+        map
+    }
+
+    /// Up to `budget` moves towards the controller's goal, the most used experts first and at most one per pool, and how many
+    /// more wait for a free slot. Neither threshold nor hold time apply. An expert whose transfer failed waits as long as it would
+    /// for the policy; the others go on.
+    fn choose_goal_swaps(
+        &self, now_ns: u64, budget: usize, blocked_pools: &BTreeSet<(usize, policy::SwapPoolKey)>, controller: &control::Controller,
+    ) -> Result<(Vec<SwapDecision>, usize)> {
+        let moves = controller.next_goal_moves(&self.projected_residents(), |layer, expert| {
+            self.policy.expert_score(layer, expert).unwrap_or(0.0)
+        })?;
+        let (mut chosen, mut stalled, mut pools) = (Vec::new(), 0, BTreeSet::new());
+        for step in moves {
+            if chosen.len() == budget { break; }
+            let layer = step.layer_id;
+            let busy = |expert| self.policy.is_in_flight(layer, expert) == Some(true) || self.policy.is_retiring(layer, expert) == Some(true);
+            if busy(step.promote_expert) || busy(step.evict_expert) || self.policy.cools_down(layer, step.promote_expert, now_ns) { continue; }
+            let pool = controller.layout().pool_key(layer, step.pool_id)
+                .with_context(|| format!("layer {layer}: no pool {} for a goal", step.pool_id))?;
+            if pools.contains(&(layer, pool)) { continue; }
+            if blocked_pools.contains(&(layer, pool)) {
+                stalled += 1;
+                continue;
+            }
+            pools.insert((layer, pool));
+            chosen.push(SwapDecision {
+                layer_id: layer,
+                promote_expert: step.promote_expert,
+                evict_expert: step.evict_expert,
+                pool,
+                promote_score: step.promote_score,
+                evict_score: step.evict_score,
+                ratio: if step.evict_score <= 0.0 { f64::INFINITY } else { step.promote_score / step.evict_score },
+            });
+        }
+        Ok((chosen, stalled))
     }
 
     /// Adds drained route deltas to the counts. Nothing is decided or moved here.
@@ -1659,15 +1812,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         now_ns: u64,
         route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
-        allow_commit: bool,
-        allow_order: bool,
+        doing: Doing<'_>,
     ) -> Result<TickSummary>
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = allow_commit && !self.is_map_pinned();
+        let Doing { commit, share, decode, order } = doing;
+        let commit = commit && !self.is_map_pinned();
         // Asked before the slots move on, as the driver asked it to drain the route deltas.
-        let due = allow_order && self.decision_due(now_ns);
+        let due = decode && self.decision_due(now_ns);
         let mut summary = TickSummary::default();
         self.spent = TickParts::default();
         let begun = self.clock();
@@ -1684,11 +1837,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.spent.fences = fenced - begun;
 
         // 2. Observe drained route deltas: they belong to steps before the commits below.
-        //    Land-only prefill boundaries (`allow_order = false`) skip decode watch start and
+        //    Boundaries without a decode step (`decode = false`) skip decode watch start and
         //    maturation so prefill-only wall-clock time never scores watched decode swaps with
-        //    zero decode waves; watches for swaps committed here start on the next ordering tick.
+        //    zero decode waves; watches for swaps committed here start on the next decode tick.
         if let Some(deltas) = route_deltas { self.observe(now_ns, deltas); }
-        if allow_order {
+        if decode {
             let observer = self.observer.as_deref();
             for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
                 self.telemetry.swaps_matured += 1;
@@ -1712,8 +1865,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             // Completed before the mode changed, held back by a pin.
             while let Some(ready) = self.ready_commits.pop_front() { self.discard_repack(ready)?; }
         }
-        if allow_commit && !self.ready_commits.is_empty() {
-            summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
+        if commit && !self.ready_commits.is_empty() {
+            summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, decode)?;
         }
 
         // 3. Advance every active staging slot across all `1..=CARDS` RTX cards.
@@ -2028,8 +2181,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     continue;
                 }
                 self.ready_commits.push_back(ready);
-                if allow_commit {
-                    summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
+                if commit {
+                    summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, decode)?;
                 } else {
                     self.telemetry.swaps_deferred_by_pin += 1;
                     summary.swaps_deferred += 1;
@@ -2045,14 +2198,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
-        if allow_commit { self.take_decode_sets()?; }
+        if commit && share { self.take_decode_sets()?; }
 
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
-        // 4. Schedule new pulls if ordering is enabled, transport is live, and capacity allows.
+        // 4. Schedule new pulls if this boundary chooses swaps, transport is live, and capacity allows.
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        if due && !self.transport_down && self.pull.is_some() && self.controls.order
+        let chooses = match order { Order::Nothing => false, Order::Policy => due, Order::Goal(_) => due || !decode };
+        if chooses && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {
             let max_in_flight = self.policy.config().max_in_flight;
             let budget = self
@@ -2063,7 +2217,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             let budget = if self.controls.interval_ns > 0 { budget.min(1) } else { budget };
             if budget > 0 {
                 let blocked = self.master.pools_without_free_slots();
-                let (decisions, stalled) = self.policy.choose_swaps(now_ns, budget, &blocked);
+                let (decisions, stalled) = match order {
+                    Order::Goal(controller) => self.choose_goal_swaps(now_ns, budget, &blocked, controller)?,
+                    _ => self.policy.choose_swaps(now_ns, budget, &blocked),
+                };
                 self.telemetry.k_stage_stalls += stalled as u64;
                 for dec in decisions {
                     let Some(slot) = self.staging.first_free_slot() else {

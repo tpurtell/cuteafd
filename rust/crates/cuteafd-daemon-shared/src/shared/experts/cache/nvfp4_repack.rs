@@ -12,6 +12,8 @@ use cuteafd_loader_placement::placement::shared_helpers::v41_resident_planes;
 use std::ffi::c_void;
 use std::ops::Range;
 
+pub mod executor;
+
 /// Single-expert slices in layer/nvfp4.rs arena order: FC1 payload/scales,
 /// FC2 payload/scales, two alphas, two input scales.
 pub type Nvfp4Planes = [CuteafdDeviceBuffer; 8];
@@ -164,6 +166,12 @@ impl Nvfp4RepackPlan {
         destination: Nvfp4Planes,
         stream: *mut c_void,
     ) -> Result<()> {
+        self.validate(sources, destination)?;
+        // SAFETY: preflight succeeded and caller owns the device buffers and stream.
+        unsafe { self.launch(library, sources, destination, stream) }
+    }
+
+    fn validate(&self, sources: &[Option<Nvfp4Planes>], destination: Nvfp4Planes) -> Result<()> {
         let device = destination[0].device_id;
         ensure!(device >= 0, "invalid NVFP4 destination device");
         ensure!(
@@ -201,6 +209,18 @@ impl Nvfp4RepackPlan {
                 );
             }
         }
+        Ok(())
+    }
+
+    // SAFETY: validate these exact descriptors before submission and follow enqueue's contract.
+    unsafe fn launch(
+        &self,
+        library: &NativeLibrary,
+        sources: &[Option<Nvfp4Planes>],
+        destination: Nvfp4Planes,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let device = destination[0].device_id;
         let tail = |p: CuteafdDeviceBuffer, off| CuteafdDeviceBuffer {
             ptr: p.ptr.wrapping_byte_add(off),
             bytes: p.bytes - off,

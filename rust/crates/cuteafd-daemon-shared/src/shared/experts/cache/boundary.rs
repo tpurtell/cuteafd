@@ -3,6 +3,9 @@
 //!
 //! The shared scheduler decides when. A family only lends its [`OnlineStepDriver`], inside the guard that stops its engine
 //! after an error: [`Backend::at_expert_boundary`](crate::shared::qwen::scheduler::Backend::at_expert_boundary).
+//!
+//! At every boundary whose map no round holds, the driver first takes over what was asked of its
+//! [controller](super::control::ControllerHandle), and keeps to it.
 use super::OnlineStepDriver;
 use anyhow::Result;
 use std::{sync::Arc, time::Duration};
@@ -19,7 +22,8 @@ pub enum Boundary {
     Land,
     /// A decode step has ended: what was used is counted, finished moves are committed, and new ones are chosen.
     Tick,
-    /// No request is served: as [`Self::Land`], and the [`Next`] says when to come back.
+    /// No request is served: as [`Self::Land`], but moves towards a goal of the controller are ordered, and the [`Next`] says when
+    /// to come back.
     Idle,
 }
 
@@ -27,7 +31,8 @@ pub enum Boundary {
 /// and for a launch whose map does not change: then it waits for a request alone.
 #[derive(Debug, Clone, Default)]
 pub struct Next {
-    /// Rings when a transfer has ended, and keeps one ring for a wait that begins later.
+    /// Rings when a transfer has ended or something was asked of the map's controller, and keeps one ring for a wait that begins
+    /// later.
     pub wake: Option<Arc<Notify>>,
     /// Come back after this time at the latest: something is under way whose end does not ring. `None` once nothing is.
     pub again: Option<Duration>,

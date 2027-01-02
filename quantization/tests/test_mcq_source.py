@@ -377,9 +377,13 @@ def test_file_modified_between_units_is_refused(snapshot, tmp_path):
     source = src.SnapshotSource(root)
     plan = plan_for(source)[:8]            # all in the first shard, two layers
     with source.open(plan, tmp_path / "scratch") as prefetcher:
+        # One layer fills the disk window, so plan[4:] cannot be copied until a take.
+        # Mutate before that take: staged units are served from scratch and skip the
+        # mtime check, so a late utime would miss SourceChanged under CPU load.
+        wait_until(lambda: prefetcher.stats()["units"] == 4)
+        os.utime(root / "model-00001.safetensors", ns=(1, 1))
         for unit in plan[:4]:
             prefetcher.take(unit.id).release()
-        os.utime(root / "model-00001.safetensors", ns=(1, 1))
         with pytest.raises(src.SourceChanged):
             for unit in plan[4:]:
                 prefetcher.take(unit.id).release()

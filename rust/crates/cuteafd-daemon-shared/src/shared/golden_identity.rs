@@ -280,6 +280,35 @@ pub fn row_differences(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Vec<String
     vec![format!("{} of {} logits rows differ, first {first}, largest difference {worst:.3e}", rows.len(), expected.len())]
 }
 
+/// By how much a row's top token must lead the second, in a logit, to count as sure.
+const SURE: f64 = 1.0;
+
+/// What other logits mean for the next token. The largest difference alone says nothing about it: it is mostly found
+/// among tokens that neither run would ever choose, and in rows of a prompt's text, which the model does not predict.
+/// Empty when all rows are the same bits.
+fn token_differences(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Vec<String> {
+    if row_differences(actual, expected).is_empty() || actual.len() != expected.len() { return Vec::new(); }
+    let log_probs = |row: &[f32]| {
+        let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let sum = row.iter().map(|&v| (v as f64 - top).exp()).sum::<f64>().ln() + top;
+        row.iter().map(|&v| v as f64 - sum).collect::<Vec<_>>()
+    };
+    let top = |row: &[f64]| (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)));
+    let (mut kl, mut largest, mut same, mut sure, mut sure_same) = (0.0, 0f64, 0, 0, 0);
+    for (a, e) in actual.iter().zip(expected) {
+        let (a, e) = (log_probs(a), log_probs(e));
+        let row = e.iter().zip(&a).map(|(e, a)| e.exp() * (e - a)).sum::<f64>();
+        (kl, largest) = (kl + row, largest.max(row));
+        let first = top(&e);
+        let equal = usize::from(first == top(&a));
+        same += equal;
+        let leads = first.is_some_and(|first| e.iter().enumerate().all(|(i, &v)| i == first || e[first] - v > SURE));
+        if leads { (sure, sure_same) = (sure + 1, sure_same + equal); }
+    }
+    vec![format!("KL mean {:.2e}, largest {largest:.2e}; same top token in {same} of {} rows, and in {sure_same} of the {sure} where it leads by more than {SURE}",
+        kl / expected.len() as f64, expected.len())]
+}
+
 /// Without a replay since `before`, a decode with graphs only compared eager steps.
 fn unreplayed<R: Runner>(runner: &R, cases: &Cases, before: u64) -> Vec<String> {
     if !cases.graphs || runner.replayed() > before { Vec::new() } else { vec!["no captured graph was replayed".to_owned()] }
@@ -425,7 +454,7 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
         runner.close(s)?;
         let expected = Outcome { rows: reference.rows[scored - rows..].to_vec(), state: reference.state.clone() };
         report.push(cases.name(format!("prefill in two calls, cut at row {split}{why}")), gated && cases.cuts_must_match && one_route.is_none(),
-            differences(&run, &expected));
+            [differences(&run, &expected), token_differences(&run.rows, &expected.rows)].concat());
     }
     // What the gate still covers then: a prompt whose units all take the one route, cut at its last page boundary and off
     // one. A prompt of less than a page has no boundary; it is cut in its middle, where a restored prefix may end, and gated.

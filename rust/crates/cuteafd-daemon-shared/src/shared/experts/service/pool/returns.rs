@@ -2,7 +2,7 @@
 use super::{load_watch, ArmedGeneration, Execution, LoadedRank, VerifiedRank, Writeback};
 use crate::shared::experts::cache::{
     fitq2_repack::{verify_inverse_plans_coverage, InverseStagingFragment},
-    ExpertCodePair, PromotionId, ResidentInverse, SwapEpoch,
+    ExpertCodePair, PromotionId, ResidentInverse, SlotBundle, SwapEpoch,
 };
 use crate::shared::memory::{
     device::{Allocation, Device, Event},
@@ -15,12 +15,13 @@ use cuteafd_ffi::{
     push_ring::RegisteredHostMapping,
     thp_arena::{ThpHostArena, ThpSystem},
 };
-use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::planner};
+use cuteafd_loader_placement::placement::planner;
 use cuteafd_transport::remote_arena::{
     control::{ExpertWritebackAttachment, ExpertWritebackPin, WritebackImage},
     RemoteArenaBackend, RemoteArenaResponderDriver, TransferHold,
 };
-use std::ops::Range;
+use std::{cell::Cell, ops::Range};
+mod slots;
 
 /// The worker admits one credit. Keep the planner's two host views, excluding
 /// any THP tail, alongside the sealed device layout.
@@ -103,7 +104,6 @@ pub(super) struct CudaPin<'d, D: RemoteArenaResponderDriver> {
     pin: ExpertWritebackPin<D>,
     registration: RegisteredHostMapping<'d>,
     done: Event<'d>,
-    state: State,
 }
 
 impl<'d, D: RemoteArenaResponderDriver> CudaPin<'d, D> {
@@ -141,7 +141,6 @@ impl<'d, D: RemoteArenaResponderDriver> CudaPin<'d, D> {
                 pin,
                 registration,
                 done,
-                state: State::Free,
             }),
             Err(error) => {
                 // SAFETY: no CUDA registration succeeded and no user saw this pin.
@@ -261,87 +260,185 @@ pub(super) struct Return {
     pub(super) victim: usize,
 }
 
-/// The worker supplies the exact local share and endpoint identity. None of
-/// the transport's THP padding or the ready word is part of this image.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Credit {
+/// Both physical projections stay occupied by H. Only the future use by V is
+/// reserved. Neither this record nor a copy receipt can authorize an overwrite.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Reservation {
     key: Return,
+    bundle: SlotBundle,
     codes: ExpertCodePair,
-    digest: String,
     world: usize,
     rank: usize,
     session: u64,
     mr_generation: u64,
+    // Expected future slot generation, independent of the transport MR.
+    slot_generation: u64,
     stride: u64,
     bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    Free,
-    Reserved(Credit),
-    Copying(Return),
-    Staged(Return),
-    Failed,
+    Free { last: PromotionId, issued: u64 },
+    Reserved(Reservation),
+    Posted(Reservation),
+    Copying(Reservation),
+    Staged(Reservation),
+    Quarantined(Reservation),
+}
+
+/// One pending pair per loaded rank. Keep the serials across CUDA pin and
+/// execution teardown. All sealed slots start at version one. A cancelled
+/// future version is never issued again, even for a different pair.
+pub(super) struct Slots {
+    state: Cell<State>,
+}
+
+// A fresh sealed load owns the first version. Even a cancelled reservation
+// permanently spends its successor. The qualification entry is single-use.
+const SEALED_VERSION: u64 = 1;
+
+impl Slots {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Cell::new(State::Free {
+                last: PromotionId(0),
+                issued: SEALED_VERSION,
+            }),
+        }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        matches!(self.state.get(), State::Free { .. })
+    }
+
+    fn release(&self, slot: Reservation) {
+        self.state.set(State::Free {
+            last: slot.key.id,
+            issued: slot.slot_generation,
+        });
+    }
+
+    pub(super) fn quarantine(&self) {
+        self.finish(false);
+    }
+
+    pub(super) fn finish(&self, drained: bool) {
+        match self.state.get() {
+            State::Reserved(slot)
+            | State::Posted(slot)
+            | State::Copying(slot)
+            | State::Staged(slot) => {
+                if drained {
+                    self.release(slot);
+                } else {
+                    self.state.set(State::Quarantined(slot));
+                }
+            }
+            State::Free { .. } | State::Quarantined(_) => {}
+        }
+    }
+}
+
+/// Private, move-only permit. The owner borrow keeps this exact worker load
+/// alive. Dropping the execution generation revokes the permit before reuse.
+#[must_use]
+pub(super) struct Credit<'w> {
+    owner: &'w Slots,
+    digest: &'w str,
+    slot: Reservation,
 }
 
 /// Only an ordered readback can produce this value. It isn't a wire message
 /// and carries no authority to change slots, routes or source ownership.
-pub(super) struct Delivered(Credit);
+pub(super) struct Delivered<'a>(&'a Credit<'a>);
 
-impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
-    pub(super) fn reserve_return(&mut self, key: Return) -> Result<Credit> {
+impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
+    pub(super) fn reserve_return(&mut self, key: Return) -> Result<Credit<'w>> {
         let rank = &self.rank.verified;
-        let pin = self.pin.as_mut().context("unregistered Spark return")?;
+        let pin = self.pin.as_ref().context("unregistered Spark return")?;
+        let owner = &self.rank.slots;
+        let State::Free { last, issued } = owner.state.get() else {
+            anyhow::bail!("busy or quarantined Spark return")
+        };
         ensure!(
-            matches!(pin.state, State::Free)
-                && !pin.done.device.library.is_quarantined_after_failed_drain()
-                && pin.pin.is_committed()
-                && key.id.0 != 0
+            !pin.done.device.library.is_quarantined_after_failed_drain()
+                && key.id > last
                 && key.before == SwapEpoch(0),
-            "busy or stale Spark return"
+            "stale Spark return"
         );
         let extent = rank.return_extent(key.layer, key.victim)?;
-        let layer = &rank.resident.layers()[&key.layer];
-        let shares = &rank.shares[&key.layer];
-        let codes = shares[key.victim].0;
-        let mask = layer.resident();
-        let resident = |id: usize| mask[id / 64] & (1 << (id % 64)) != 0;
-        ensure!(
-            layer.mount().tile_order() == ExpertTileOrder::InputMajor
-                && shares.get(key.promote).is_some_and(|s| s.0 == codes)
-                && resident(key.promote)
-                && !resident(key.victim)
-                && extent.start == 0
-                && extent.end <= rank.writeback.stride,
-            "incompatible Spark return pair"
-        );
-        let credit = Credit {
+        let binding = self.rank.return_slot(key, &extent)?;
+        let slot = Reservation {
             key,
-            codes,
-            digest: rank.selection_digest.clone(),
+            bundle: binding.bundle,
+            codes: binding.codes,
             world: rank.world,
             rank: rank.rank,
             session: rank.worker_session_id,
             mr_generation: pin.pin.mr_generation,
+            slot_generation: issued
+                .checked_add(1)
+                .context("Spark slot generation exhausted")?,
             stride: rank.writeback.stride,
             bytes: extent.end,
         };
-        pin.state = State::Reserved(credit.clone());
-        Ok(credit)
+        ensure!(
+            pin.pin
+                .publish_if_committed(|| owner.state.set(State::Reserved(slot))),
+            "retired Spark return generation"
+        );
+        Ok(Credit {
+            slot,
+            owner,
+            digest: &rank.selection_digest,
+        })
     }
 
-    pub(super) fn stage_return(&mut self, Delivered(credit): &Delivered) -> Result<()> {
-        let pin = self.pin.as_mut().context("unregistered Spark return")?;
+    fn check_credit(&self, credit: &Credit<'_>) -> Result<()> {
+        let pin = self.pin.as_ref().context("unregistered Spark return")?;
+
         ensure!(
-            matches!(&pin.state, State::Reserved(expected) if expected == credit)
+            std::ptr::eq(credit.owner, &self.rank.slots)
+                && credit.digest == self.rank.verified.selection_digest
+                && credit.slot.mr_generation == pin.pin.mr_generation
                 && !pin.done.device.library.is_quarantined_after_failed_drain()
                 && pin.pin.is_committed(),
             "wrong Spark return reservation or retired generation"
         );
-        let key = credit.key;
+        Ok(())
+    }
+
+    /// The only early release consumes the original permit. After admission
+    /// the pinned operation holds it until a full drain.
+    pub(super) fn cancel_unposted(&mut self, credit: Credit<'_>) -> Result<()> {
+        self.check_credit(&credit)?;
+        ensure!(
+            credit.owner.state.get() == State::Reserved(credit.slot),
+            "Spark return already posted"
+        );
+        self.rank.slots.release(credit.slot);
+        Ok(())
+    }
+
+    pub(super) fn stage_return(&mut self, Delivered(credit): &Delivered<'_>) -> Result<()> {
+        self.check_credit(credit)?;
+        let pin = self.pin.as_ref().context("unregistered Spark return")?;
+        let slot = credit.slot;
+        ensure!(
+            credit.owner.state.get() == State::Posted(slot),
+            "stale Spark return delivery"
+        );
+        let key = slot.key;
         let extent = self.rank.verified.return_extent(key.layer, key.victim)?;
-        ensure!(extent == (0..credit.bytes), "Spark return extent changed");
-        let bytes = usize::try_from(credit.bytes)?;
+        let binding = self.rank.return_slot(key, &extent)?;
+        ensure!(
+            extent == (0..slot.bytes)
+                && binding.bundle == slot.bundle
+                && binding.codes == slot.codes,
+            "Spark return slot changed"
+        );
+        let bytes = usize::try_from(slot.bytes)?;
         let source = cuteafd_ffi::CuteafdHostBuffer {
             ptr: pin.pin.address as *mut _,
             bytes,
@@ -359,13 +456,13 @@ impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
             anyhow::bail!("missing FITQ return stream")
         };
         // Failure after submission (including event record failure) leaves
-        // both buffers unavailable until the generation's final drain.
-        pin.state = State::Failed;
+        // the slot unavailable until the rank is reloaded.
+        self.rank.slots.quarantine();
         // SAFETY: the readback sealed this rank against further writes.
         // The exclusive generation retains the CUDA pin, repack and event
         // through the prefill owner's drain, including on cancellation.
         unsafe { worker.stage_return(source, self.repack.buffer, &pin.done)? };
-        pin.state = State::Copying(key);
+        self.rank.slots.state.set(State::Copying(slot));
         Ok(())
     }
 
@@ -377,16 +474,16 @@ impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
             !pin.done.device.library.is_quarantined_after_failed_drain() && pin.pin.is_committed(),
             "retired Spark return generation"
         );
-        match pin.state {
-            State::Staged(done) if done == key => return Ok(true),
-            State::Copying(current) if current == key => {}
+        let slot = match self.rank.slots.state.get() {
+            State::Staged(done) if done.key == key => return Ok(true),
+            State::Copying(current) if current.key == key => current,
             _ => anyhow::bail!("wrong Spark return or no copy in flight"),
-        }
-        pin.state = State::Failed;
+        };
+        self.rank.slots.quarantine();
         let device = pin.done.device;
         // SAFETY: the event was recorded after the copy on the live owner.
         if !device.run(|| unsafe { device.library.cuda_event_query(pin.done.raw) })? {
-            pin.state = State::Copying(key);
+            self.rank.slots.state.set(State::Copying(slot));
             return Ok(false);
         }
         // SAFETY: the sealed landing is idle. The verified word follows the
@@ -395,7 +492,7 @@ impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
             pin.pin
                 .stamp_first(self.rank.verified.landing.ready.start, key.id.0)?
         };
-        pin.state = State::Staged(key);
+        self.rank.slots.state.set(State::Staged(slot));
         Ok(true)
     }
 }
@@ -404,35 +501,45 @@ impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
 /// the victim and each registered area and fences its gather before posting.
 pub(super) struct Outbound<'a, B: RemoteArenaBackend> {
     image: WritebackImage<'a, B>,
-    credit: Credit,
+    credit: &'a Credit<'a>,
     writes: Vec<InverseStagingFragment>,
 }
 
 impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
     pub(super) fn open(
         attachment: &'a mut ExpertWritebackAttachment<B>,
-        credits: &[Credit],
+        credits: &'a [Credit<'a>],
         inverse: &ResidentInverse,
         rank: usize,
     ) -> Result<Self> {
         let credit = credits.get(rank).context("missing Spark return rank")?;
-        let world = credit.world;
+        ensure!(
+            credit.owner.state.get() == State::Reserved(credit.slot),
+            "stale or posted Spark slot"
+        );
+        let slot = credit.slot;
+        let world = slot.world;
         ensure!(
             credits.len() == world
                 && attachment.ranks().len() == world
                 && inverse.rank_bytes.len() == world
-                && inverse.layer_epoch == credit.key.before,
+                && inverse.layer_epoch == slot.key.before,
             "incomplete or stale Spark return"
         );
-        for (i, c) in credits.iter().enumerate() {
+        for (i, permit) in credits.iter().enumerate() {
+            let c = permit.slot;
+            ensure!(
+                matches!(permit.owner.state.get(), State::Reserved(s) | State::Posted(s) | State::Copying(s) | State::Staged(s) if s == c),
+                "stale Spark return permit"
+            );
             let bytes = usize::try_from(c.bytes)?;
             ensure!(
                 c.rank == i
                     && c.world == world
-                    && c.key == credit.key
-                    && c.codes == credit.codes
-                    && c.digest == credit.digest
-                    && c.stride == credit.stride
+                    && c.key == slot.key
+                    && c.codes == slot.codes
+                    && permit.digest == credit.digest
+                    && c.stride == slot.stride
                     && c.bytes <= c.stride
                     && inverse.rank_bytes.get(&i) == Some(&bytes)
                     && attachment.worker_session(i) == Some(c.session)
@@ -450,8 +557,8 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
                 && first.spark_tp == world
                 && first.ep_groups == 1
                 && first.ep_rank == 0
-                && first.layer_id == credit.key.layer
-                && first.expert_id == credit.key.victim,
+                && first.layer_id == slot.key.layer
+                && first.expert_id == slot.key.victim,
             "Spark return inverse differs from reservation"
         );
         let mut writes: Vec<_> = inverse
@@ -461,10 +568,11 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
             .filter(|piece| piece.dest_spark_rank == rank)
             .collect();
         writes.sort_by_key(|piece| std::cmp::Reverse(piece.dest_byte_offset));
-        let image = attachment.image(rank, credit.stride, credit.bytes, 0)?;
+        let image = attachment.image(rank, slot.stride, slot.bytes, 0)?;
+        credit.owner.state.set(State::Posted(slot));
         Ok(Self {
             image,
-            credit: credit.clone(),
+            credit,
             writes,
         })
     }
@@ -510,11 +618,11 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
         Ok(sent)
     }
 
-    pub(super) fn try_deliver(&mut self, device: i32) -> Result<Option<Delivered>> {
+    pub(super) fn try_deliver(&mut self, device: i32) -> Result<Option<Delivered<'a>>> {
         Ok(self
             .image
             .try_seal(device)?
-            .then(|| Delivered(self.credit.clone())))
+            .then_some(Delivered(self.credit)))
     }
 }
 

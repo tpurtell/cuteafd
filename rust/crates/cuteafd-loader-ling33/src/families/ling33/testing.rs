@@ -3201,6 +3201,144 @@ mod tests {
         );
     }
 
+    /// A layer gets all its 512 experts only with the workspace and the programs for prefill (#1775). A launch that completes none
+    /// pays for neither, with and without pinned layers, and every layer leaves an expert to the Sparks.
+    #[test]
+    fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
+        use crate::families::ling33::{
+            admission::{admit_with_boundary, gather, Cards, ExpertSwapOptions, FactsRequest, TRIED},
+            launch::{Launch, LaunchRequest},
+            placement::{Admitted, Ling33Inputs},
+            programs::Purpose,
+            routed::CardClass,
+        };
+        use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
+        use cuteafd_loader_placement::placement::{expert_cache::{complete_layers, workspace_note, CacheWorkspace}, Onboard};
+        const SPARKS: usize = 4;
+        let dir = tempfile::tempdir()?;
+        let programs = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = std::sync::Arc::new(Catalog::open(&view)?);
+        let open = |prefill_rows| Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188],
+            sparks: SPARKS, drafts: false, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, decode_rows: 64, prefill_rows, waves: 1,
+            context: 131_072, sequences: 4, prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Auto,
+            decode: cuteafd_loader_placement::plan::fitq_decode::Request::AUTO });
+        let launch = open(2752)?;
+        let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+        let gathered = |launch: &Launch, bytes: u64| gather(&FactsRequest { checkpoint: &cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?, launch,
+            cards: Cards::Planned(vec![bytes]), sparks: vec![120 << 30; SPARKS], explicit_context: true, pool_tokens: Some(262_144),
+            target_pool_tokens: None, vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: Some(0),
+            host: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 16,
+            prefix_mark_budget: 0, prefix_slots: None, prefix_min_tokens: None, replies, decode_graphs: false, expert_usage: false,
+            resident_weight_limit: None, draft: None, kv_tier: Default::default() });
+        let on_card = |bytes| gathered(&launch, bytes);
+        let admit = |inputs: &Ling33Inputs, pinned, boundary| admit_with_boundary(&launch, inputs.clone(), Onboard::Layers(pinned), replies,
+            &ExpertSwapOptions { boundary, ..Default::default() }).map(|(_, admitted)| admitted);
+
+        let (bank, decode_rows, most_rows) = (launch.bank.fitq().unwrap(), launch.shape.decode_rows, launch.shape.most_rows());
+        // The bytes of the workspace and of further code, where unclamped and clamped layers run prefill programs or not.
+        let taken = |rows: usize, prefills: [bool; 2]| -> anyhow::Result<([u64; 2], u64)> {
+            let classes = [0, 1].map(|n| CardClass { class: ActivationClass::ALL[n], decode_only: !prefills[n] });
+            Ok((bank.card_workspace_for_rows(&classes, rows)?.map(|bytes| bytes as u64), bank.further_code_bytes(&classes, rows)?))
+        };
+        let check = |admitted: &Admitted, rows: usize, prefills: [bool; 2], label: &str| -> anyhow::Result<()> {
+            let (cache, (workspace, code)) = (admitted.partial_expert_cache.as_ref().unwrap(), taken(rows, prefills)?);
+            assert_eq!((cache.workspace_rows, cache.card_workspace), (rows, workspace), "{label}");
+            let held = bank.card_classes(&catalog.cfg, cache.rtx_layers.iter().map(|(layer, plan)| (*layer, plan.runs_ws_a8_prefill())));
+            assert_eq!(held.iter().map(|class| !class.decode_only).collect::<Vec<_>>(), prefills, "{label}");
+            let counted = admitted.solved.facts.allowances.iter().filter(|a| a.source.starts_with("ling33/further-expert-package-code"))
+                .map(|a| a.bytes).sum::<u64>();
+            assert_eq!(counted, code, "{label}");
+            Ok(())
+        };
+        let on_rtx = |admitted: &Admitted| admitted.solved.phases.iter().filter(|phase| phase.budget == "rtx0")
+            .map(|phase| (phase.owned + phase.opaque, phase.available)).collect::<Vec<_>>();
+        let free = |admitted: &Admitted| on_rtx(admitted).into_iter().map(|(used, available)| available - used).min().unwrap();
+
+        let big = on_card(400 << 30)?;
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let all = admit(&big, 0, boundary)?;
+            let cache = all.partial_expert_cache.as_ref().unwrap();
+            assert_eq!(complete_layers(&cache.plan).count(), 68, "{boundary}");
+            assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.resident_count() == 512 && !plan.is_partial_residency()));
+            assert!(cache.online.is_none());
+            check(&all, most_rows, [true; 2], &format!("{boundary}: all"))?;
+            let note = workspace_note(cache);
+            assert!(note.contains(&format!("for prefill: {most_rows} rows")) && note.contains("68 layers of the cache are complete"), "{note}");
+
+            // What the last expert of every layer takes.
+            let last = cache.rtx_layers.iter().map(|(_, plan)| plan.projections.iter().filter(|p| p.expert == 511)
+                .map(|p| (p.tiles_bytes + p.row_scales_bytes) as u64).sum::<u64>()).collect::<Vec<_>>();
+            let (largest, (used, available)) = (*last.iter().max().unwrap(), on_rtx(&all).into_iter().max().unwrap());
+            // A card whose fill may take so many bytes less than all experts need. The budget keeps 0.5% of the free memory back.
+            let needed = cache.plan.ledger.total_card_bytes;
+            let smaller = |missing: u64| {
+                let mut small = big.clone();
+                let budget = small.budgets.iter_mut().find(|budget| budget.id == "rtx0").unwrap();
+                budget.physical_bytes = budget.physical_bytes - available + used - needed + (needed - missing) * 1000 / 995 + 2;
+                budget.logical_bytes = budget.physical_bytes;
+                small
+            };
+            // Half of what prefill takes more on the card is missing beside those experts. The smaller workspace has room for
+            // some of them, and still they stay on the Sparks.
+            let [(prefill, prefill_code), (decode, decode_code)] = [taken(most_rows, [true; 2])?, taken(decode_rows, [false; 2])?];
+            let extra = prefill.iter().sum::<u64>() + prefill_code - decode.iter().sum::<u64>() - decode_code;
+            assert!(extra / 2 > largest, "{extra} bytes are no room for an expert of {largest}, so this shows nothing");
+            let none = admit(&smaller(last.iter().sum::<u64>() + extra / 2), 0, boundary)?;
+            let cache = none.partial_expert_cache.as_ref().unwrap();
+            assert!(cache.plan.layers.iter().all(|layer| layer.resident_count == 511 && !layer.skip_spark_wave), "{boundary}");
+            assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
+            assert_eq!(CacheWorkspace::of(cache), CacheWorkspace::Decode, "{boundary}");
+            check(&none, decode_rows, [false; 2], &format!("{boundary}: none"))?;
+            if boundary == ExpertSwapBoundary::Static {
+                // Without the last expert of each of the 8 clamped layers, no clamped program for prefill is bound.
+                // The MiB is for what the plan counts besides the experts.
+                let some = admit(&smaller(last.iter().rev().take(8).sum::<u64>() - (1 << 20)), 0, boundary)?;
+                let complete = complete_layers(&some.partial_expert_cache.as_ref().unwrap().plan).collect::<Vec<_>>();
+                assert_eq!(complete, (4..64).collect::<Vec<_>>());
+                check(&some, most_rows, [true, false], "the unclamped layers")?;
+            }
+
+            // A pinned layer prefills with the programs of its class. Without a complete layer nobody needs those of the other, and
+            // the cache has their bytes.
+            let pinned = admit(&on_card(96 << 30)?, 1, boundary)?;
+            let cache = pinned.partial_expert_cache.as_ref().unwrap();
+            assert_eq!((cache.plan.pinned_layer_count, complete_layers(&cache.plan).count()), (1, 0));
+            check(&pinned, most_rows, [true, false], &format!("{boundary}: one pinned"))?;
+            let saved = taken(most_rows, [true; 2])?.0.iter().sum::<u64>() + prefill_code
+                - taken(most_rows, [true, false])?.0.iter().sum::<u64>() - taken(most_rows, [true, false])?.1;
+            let filled = cache.plan.ledger.total_card_bytes;
+            let left = (free(&pinned) + filled) * 995 / 1000 - filled;
+            assert!(saved > 2 * largest, "{saved} bytes are no experts of {largest}, so this shows nothing");
+            assert!(left < 2 * largest, "{boundary}: the fill left {left} bytes, room for experts of {largest}");
+
+            // Without a complete layer the launch is solved again only if that saves something. Split layers need the workspace and
+            // the programs for prefill of both packages anyway.
+            for (on_card_too, tried) in [(ExpertPrefillOnCard::None, &[CacheWorkspace::Prefill, CacheWorkspace::Decode][..]),
+                (ExpertPrefillOnCard::All, &[CacheWorkspace::Prefill])] {
+                for whole in [0, 1] {
+                    TRIED.take();
+                    let (_, admitted) = admit_with_boundary(&launch, on_card(96 << 30)?, Onboard::Layers(whole), replies,
+                        &ExpertSwapOptions { boundary, prefill_on_card: on_card_too, ..Default::default() })?;
+                    let cache = admitted.partial_expert_cache.as_ref().unwrap();
+                    assert_eq!(complete_layers(&cache.plan).count(), 0);
+                    assert_eq!(TRIED.take(), tried, "{boundary}, {on_card_too}, {whole} pinned");
+                    let prefills = whole > 0 || on_card_too == ExpertPrefillOnCard::All;
+                    assert_eq!(CacheWorkspace::of(cache) == CacheWorkspace::Prefill, prefills, "{boundary}, {on_card_too}, {whole} pinned");
+                }
+            }
+        }
+
+        // Complete layers prefill on the card also where a prefill unit has no more rows than a decode step.
+        let small = open(64)?;
+        assert_eq!(small.shape.most_rows(), decode_rows);
+        let (_, all) = admit_with_boundary(&small, gathered(&small, 400 << 30)?, Onboard::Layers(0), replies,
+            &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() })?;
+        let note = workspace_note(all.partial_expert_cache.as_ref().unwrap());
+        assert!(note.contains("for prefill: 64 rows") && note.contains("68 layers of the cache are complete"), "{note}");
+        Ok(())
+    }
+
     #[test]
     fn expert_paging_admission_and_plan_contract() {
         use crate::families::ling33::{
@@ -3544,20 +3682,6 @@ mod tests {
 
             if sparks == 4 {
                 spark_charges_4 = launch.spark_charges().unwrap();
-
-                // A card with room for every expert still completes no layer, so no fill binds more programs than the
-                // dry pass counted when it set the cache's budget (#1659).
-                let mut roomy = base_inputs.clone();
-                let budget = roomy.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
-                (budget.physical_bytes, budget.logical_bytes) = (400 << 30, 400 << 30);
-                for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                    let (_, full) = admit_with_boundary(&launch, roomy.clone(), Onboard::Layers(0), replies,
-                        &ExpertSwapOptions { boundary, ..Default::default() }).unwrap();
-                    let cache = full.partial_expert_cache.as_ref().unwrap();
-                    assert_eq!(cache.rtx_layers.len(), 68);
-                    assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.resident_count() == 511 && !plan.runs_ws_a8_prefill()));
-                    assert_eq!(cache.online.is_some(), boundary == ExpertSwapBoundary::On);
-                }
             }
 
             // 5) Spark-tight `on` falls back cleanly to `Off` preserving `SparkCapacityShortfall`,

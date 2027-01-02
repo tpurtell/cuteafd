@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn planner_matches_runtime_for_bf16_qwen_with_native_mtp() -> Result<()> {
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::PlanInput, plan::PlanOptions, plan::MediaMode};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::PlanOptions, plan::MediaMode};
         use cuteafd_loader_qwen4::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
         use cuteafd_core::GqaRowServingLayout;
         let dir = tempfile::tempdir()?;

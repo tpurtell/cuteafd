@@ -119,27 +119,27 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     fn all_held(resident: &[u64]) -> Placement<'_> { Placement { resident, on_sparks: &[u64::MAX; 2] } }
     share.set_wanted(3, &[0b0110, 0])?;
     assert_eq!(share.device_offset(3), Some(48));
-    assert_eq!(share.due(&[]), BTreeSet::from([3]));
-    assert_eq!(share.due(&[4, 3]), BTreeSet::from([3, 4]), "a changed map brings its layer along");
+    assert_eq!(share.due(&[], false), BTreeSet::from([3]));
+    assert_eq!(share.due(&[4, 3], false), BTreeSet::from([3, 4]), "a changed map brings its layer along");
     let mut staged = [0u8; 16];
-    assert_eq!(share.publish(3, &all_held(&resident[..2]), &mut staged)?, 48);
+    assert_eq!(share.publish(3, &all_held(&resident[..2]), false, &mut staged)?, 48);
     assert_eq!(table(&staged), [0b0010, 0]);
-    assert!(share.due(&[]).is_empty());
+    assert!(share.due(&[], false).is_empty());
     // An expert that leaves the card leaves the set, and one that arrives joins it if it is wanted.
-    share.publish(3, &all_held(&[0b1001, 0]), &mut staged)?;
+    share.publish(3, &all_held(&[0b1001, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0, 0], None));
-    share.publish(3, &all_held(&[0b1100, 0]), &mut staged)?;
+    share.publish(3, &all_held(&[0b1100, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0b0100, 0], Some(48)));
-    share.publish(4, &all_held(&[1, 0]), &mut staged)?;
+    share.publish(4, &all_held(&[1, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(4)), (vec![1, 0], Some(64)));
 
     // What no Spark holds is computed on the card, whatever is wanted.
     let card_only = Placement { resident: &[0b1101, 0], on_sparks: &[!0b1001, u64::MAX] };
-    share.publish(3, &card_only, &mut staged)?;
-    assert_eq!((table(&staged), share.table(3, &card_only).unwrap().1), (vec![0b1101, 0], staged.to_vec()));
+    share.publish(3, &card_only, false, &mut staged)?;
+    assert_eq!((table(&staged), share.table(3, &card_only, false).unwrap().1), (vec![0b1101, 0], staged.to_vec()));
 
     share.set_wanted(3, &[0b0110, 0])?;
-    assert!(share.due(&[]).is_empty(), "the same set changes nothing");
+    assert!(share.due(&[], false).is_empty(), "the same set changes nothing");
     for (layer, words) in [(3, 1), (9, 2), (5, 2)] {
         assert!(share.set_wanted(layer, &vec![0; words]).is_err(), "layer {layer}, {words} words");
     }
@@ -5446,7 +5446,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
     assert!(driver.is_transport_down());
 
     let mut share = PrefillShare::all(&mut host_bitsets, prefill_sizing.bitset_table_offset, words, [(layer_id, 0, true)])?;
-    driver.enable_prefill_share()?;
+    driver.enable_prefill_share(&share)?;
     assert_eq!(driver.observer().prefill().unwrap().cards(), 2);
 
     let bs0 = Allocation::new(d0, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
@@ -6321,7 +6321,7 @@ fn a_swap_between_the_halves_of_a_split_prefill_wave_waits_for_the_next_step() -
     let table = 8;
     let mut host = tables(&bs0)?;
     let mut share = PrefillShare::all(&mut host, table, 1, [(layer_id, 0, true)])?;
-    driver.enable_prefill_share()?;
+    driver.enable_prefill_share(&share)?;
     for (card, bitsets) in [(0, &bs0), (1, &bs1)] {
         crate::shared::memory::device::Device { library: &library, id: card }.run(|| library.copy_h2d(bitsets.buffer, &host))?;
     }
@@ -6757,7 +6757,7 @@ fn both_cards_split_decode_waves_by_the_same_decode_set() -> Result<()> {
             let mut host = vec![0; bs0.buffer.bytes];
             library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
             let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
-            driver.enable_prefill_share()?;
+            driver.enable_prefill_share(&share)?;
             for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
             Ok(share)
         }).transpose()?;
@@ -7118,7 +7118,7 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
             let mut host = vec![0; bs0.buffer.bytes];
             library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
             let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
-            driver.enable_prefill_share()?;
+            driver.enable_prefill_share(&share)?;
             for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
             Ok(share)
         }).transpose()?;
@@ -7974,3 +7974,6 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     }
     Ok(())
 }
+
+/// The controller of the map at the boundaries of the driver (#1769).
+mod controlled;

@@ -92,6 +92,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -127,5 +128,4 @@ cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-sup
 cuteafd-loader-step5 = { path = "../cuteafd-loader-step5", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
-tempfile.workspace = true
 tower.workspace = true

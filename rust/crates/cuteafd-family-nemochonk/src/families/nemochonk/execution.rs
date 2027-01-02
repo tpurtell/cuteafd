@@ -12,7 +12,7 @@
 //!   DSA (`dsa_owner`, zero KV replication), Spark RDMA on GPU 0 overlapped with split shared
 //!   experts, and LM head + native 3-step MTP on GPU 1 (`head_rank`).
 use super::{
-    experts::{PartialExpertCache, RoutedExperts, SparkWave},
+    experts::{RoutedExperts, SparkWave},
     graphs::{self, JoinedGraphs},
     layers::{
         carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,

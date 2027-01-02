@@ -4055,8 +4055,12 @@ def test_every_stage_stats_check_reads_settled_stats():
     # and first_request; the original settled reads remain exactly routed.
     settled = [line.strip() for line in source.splitlines() if "client.get_settled_stats()" in line]
     assert settled == [
+        "before = client.get_settled_stats()",
+        "activity = extract_speculation_activity(before, client.get_settled_stats(), records)",
         "spec_stats_before = client.get_settled_stats()",
         "spec_stats_after = client.get_settled_stats()",
+        "before = client.get_settled_stats()",
+        "activity = extract_speculation_activity(before, client.get_settled_stats(), primary)",
         "stats_before = raw_ready if raw_ready is not None else client.get_settled_stats()",
         "stats_post_evict = client.get_settled_stats()",
         "stats_after = client.get_settled_stats()",
@@ -4893,6 +4897,13 @@ def test_mini_g8_container_requires_actual_uuid_and_artifacts(tmp_path):
         value = "\n".join(f"{v}  {k}" for k, v in hashes.items()) if "sha256sum" in cmd else uuid
         return subprocess.CompletedProcess(cmd, 0, value, "")
     assert mod.verify_mini_g8_container(plan, role, run)["artifact_sha256"] == hashes
+    plan.topology.coordinator_gpus[0] = 1
+    def granted(cmd, **kw):
+        if cmd[0] == "nvidia-smi":
+            assert cmd[1:3] == ["-i", "1"]
+        return run(cmd, **kw)
+    assert mod.verify_mini_g8_container(plan, role, granted)["gpu_uuid"] == uuid
+    plan.topology.coordinator_gpus[0] = 0
     def wrong_uuid(cmd, **kw):
         result = run(cmd, **kw)
         if cmd[0] == "docker" and "nvidia-smi" in cmd:
@@ -4935,7 +4946,51 @@ def test_mini_g8_ready_red_is_sealed_before_no_prompt_and_teardown(tmp_path, mon
     assert evidence.name in (Path(plan.output_dir) / "SHA256SUMS").read_text()
 
 
-def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_path, monkeypatch):
+def test_mini_g8_probe_uses_authenticated_ordinary_chat(monkeypatch):
+    import io
+    mod = load_module()
+    client = mod.ServeHttpClient("http://localhost", api_key="test")
+    prompts = [{"prompt": "test"}]
+    body = client._greedy_payload(model="mini", messages=[{"role": "user", "content": "test"}], max_tokens=64)
+    reply = mini_g8_probe_reply("mini")
+    batch = [reply] * 4
+    def request(req, timeout):
+        assert req.get_header("Authorization") == "Bearer test"
+        if req.full_url == "http://localhost/v1/bench/probe":
+            assert json.loads(req.data) == {"spec": {}, "body": body}
+            return io.BytesIO(json.dumps(reply).encode())
+        assert req.full_url == "http://localhost/v1/bench/probe-batch"
+        assert json.loads(req.data) == {"members": [{"body": body, "prompt_ids": [i]} for i in range(4)]}
+        return io.BytesIO(json.dumps(batch).encode())
+    monkeypatch.setattr(mod.urllib.request, "urlopen", request)
+    assert client.mini_g8_probe("mini", prompts, 64) == [reply]
+    ids = [[i] for i in range(4)]
+    assert client.mini_g8_probe("mini", prompts * 4, 64, prompt_ids=ids) == batch
+    batch.pop()
+    with pytest.raises(RuntimeError, match="invalid probe-batch"):
+        client.mini_g8_probe("mini", prompts * 4, 64, prompt_ids=ids)
+
+
+def mini_g8_probe_reply(model):
+    return {"server": {"model": model}, "timing": {"finish_reason": "stop"},
+            "content": "contract", "reasoning": "",
+            "probe": {"engine": "inkling2_mini", "prompt_ids": [1], "generated": [2],
+                      "cold": False, "no_speculation": False, "error": None},
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+
+@pytest.mark.parametrize("bad", [None, [], [True], [-1], [2 ** 32], [1.0], ["2"], [2, 3]])
+def test_mini_g8_rejects_invalid_primary_ids(bad):
+    mod = load_module()
+    reply = mini_g8_probe_reply("mini")
+    reply["probe"]["generated"] = bad
+    with pytest.raises(RuntimeError, match="generated IDs"):
+        mod._mini_g8_primary(reply, "mini", {"id": "test"})
+
+
+@pytest.mark.parametrize("fault", [None, "different_ids", "different_prompt", "missing_ids", "inactive",
+                                    "replica", "prompt_replica", "batch_inactive"])
+def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_path, monkeypatch, fault):
     mod = load_module(launch_report=None)
     plan, role = mini_g8_contract(tmp_path, mod)
     seen = []
@@ -4963,6 +5018,29 @@ def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_pat
                 for p in prompts]
     monkeypatch.setattr(mod, "_run_concurrent_width", width)
     class Client:
+        def mini_g8_probe(self, model, prompts, max_tokens, *, prompt_ids=None):
+            reply = mini_g8_probe_reply(model)
+            if fault == "missing_ids":
+                del reply["probe"]["generated"]
+            if state["arm"].role == "spec_cand":
+                if fault == "different_ids":
+                    reply["probe"]["generated"] = [3]
+                if fault == "different_prompt":
+                    reply["probe"]["prompt_ids"] = [4]
+                if fault != "inactive":
+                    reply["usage"]["speculation"] = {"proposed": 1, "accepted": 1, "cycles": 1}
+            if prompt_ids is None:
+                return [reply]
+            assert prompt_ids == [[1]] * len(prompts)
+            replies = [reply] * len(prompts)
+            if state["arm"].role == "spec_cand" and len(prompts) == 16:
+                if fault in ("replica", "prompt_replica"):
+                    key = "generated" if fault == "replica" else "prompt_ids"
+                    replies[0] = {**reply, "probe": {**reply["probe"], key: [5]}}
+                if fault == "batch_inactive":
+                    del reply["usage"]["speculation"]
+            return replies
+
         def get_stats(self):
             return mini_g8_ready_contract(role, state["arm"])
         def get_model_id(self):
@@ -4975,8 +5053,17 @@ def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_pat
                 return subprocess.CompletedProcess(cmd, 2, "", refusal.expected_error_patterns[0])
         return subprocess.CompletedProcess(cmd, 0, "", "")
     tracker = mod.TeardownTracker(run_subprocess=run)
+    if fault:
+        with pytest.raises(RuntimeError, match="generated IDs|W1(6)? (member 0 differs|inactive)"):
+            mod.run_g8_invariance_stage(plan, Client(), tracker, run_subprocess=run)
+        assert tracker.events and all(e["ok"] for e in tracker.events)
+        return
     result = mod.run_g8_invariance_stage(plan, Client(), tracker, run_subprocess=run)
     assert result["verdict"] == "PASS"
+    assert result["primary_token_ids"] == "PASS"
+    assert result["concurrent_token_ids"] == {"4": "PASS", "16": "PASS", "64": "UNTESTED"}
+    for arm in result["arms"].values():
+        assert [len(batch[0]["records"]) for batch in arm["probe_batches"].values()] == [4, 16]
     assert seen == [(a.arm_id, width) for a in plan.g8_arms
                     for width in ([1, 4, 16, 64] if a.role == "decode_ref" else [1])]
     assert len(list(Path(plan.output_dir).glob("mini-g8-evidence-*-ready.json"))) == 4

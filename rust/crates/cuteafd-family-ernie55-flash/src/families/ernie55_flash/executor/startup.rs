@@ -289,6 +289,7 @@ pub unsafe fn with_resident_pair<T>(
         expert_modules.map(|modules| modules.load()).transpose())?;
     let mut pair = diagnostics.observe(&physical, Site::PairPeerExchange, ||
         PairExecutor::new(ranks, lanes, remote, head_rows, transport))?;
+    for warning in &solved.decode_warnings { warning.emit(); }
     session(&mut pair, &solved, StartupOwners { preweight, slabs, diagnostics })
 }
 
@@ -744,6 +745,7 @@ pub unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
     })?;
     let mut executor = diagnostics.observe(&[gpu], Site::SparkExecutor, ||
         super::spark::SparkExecutor::new(rank, local, link, remote))?;
+    for warning in &solved.decode_warnings { warning.emit(); }
     let result = session(&mut executor, &solved, StartupOwners { preweight, slabs, diagnostics });
     drop(executor);
     drop(target_modules);

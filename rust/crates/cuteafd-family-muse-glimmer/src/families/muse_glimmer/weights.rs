@@ -11,13 +11,16 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
-    dense_trellis::{TrellisDType, TrellisRoute},
+    dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute},
     draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule},
     programs::Programs,
     CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef,
 };
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
-use cuteafd_loader_muse_glimmer::families::muse_glimmer::{Checkpoint, WeightLayout};
+use cuteafd_loader_muse_glimmer::{
+    families::muse_glimmer::{Checkpoint, WeightLayout},
+    plan::admission::{self, FITQ_A8_DECODE_COMPILED_ROWS},
+};
 use cuteafd_loader_placement::{
     formats::{fitq2::PhysicalPart, trellis_core::ProjectionScratchLayout},
     plan::{fitq_decode, fitq_prefill},
@@ -110,6 +113,7 @@ pub struct Weights<'a> {
     dense: BTreeMap<String, CoreWeights<'a>>,
     programs: BTreeMap<(usize, usize, usize, usize), Projection<'a>>,
     scratch: Option<ProjectionScratch<'a>>,
+    attention_stack: Option<A8Stack<'a>>,
     fitq_prefill: fitq_prefill::Policy,
     fitq_decode: fitq_decode::Policy,
     missing_live: Vec<String>,
@@ -384,8 +388,30 @@ impl<'a> Weights<'a> {
             live_buckets,
             admitted_scratch,
         )?;
-        Ok(Self {
+        let mut attention_stack = None;
+        if decode.is_int8() {
+            if let Some(key) = admission::attention_stack(&layout.dense) {
+                if A8Stack::listed(package, &key)? {
+                    let stripe = decode_width.min(FITQ_A8_DECODE_COMPILED_ROWS);
+                    let stack = device.run(|| -> Result<_> {
+                        let mut stack = A8Stack::load(package, key, stripe)?;
+                        if live_buckets.is_some() {
+                            let missing = stack.bind_live(package, &[stripe]);
+                            ensure!(missing.is_empty(), "Glimmer attention stack missing live programs: {missing:?}");
+                        }
+                        Ok(stack)
+                    })?;
+                    attention_stack = Some(stack);
+                } else {
+                    tracing::debug!(?key, "Glimmer attention stack absent from package, using individual projections");
+                }
+            } else {
+                tracing::debug!("Glimmer attention projections lack compatible FQ6 geometry or shared signs, using individual projections");
+            }
+        }
+        let weights = Self {
             device,
+            attention_stack,
             projections,
             exact,
             dense,
@@ -395,7 +421,15 @@ impl<'a> Weights<'a> {
             fitq_decode: decode,
             missing_live,
             decode_width,
-        })
+        };
+        if let Some(stack) = &weights.attention_stack {
+            // Immutable once mounted. Check every physical projection, including
+            // those sharing a program by geometry, before publishing the stack.
+            for layer in 0..checkpoint.config.num_hidden_layers {
+                weights.validate_attention_layer(&format!("model.language_model.layers.{layer}"), stack.key())?;
+            }
+        }
+        Ok(weights)
     }
 
     pub(super) fn missing_live_programs(&self) -> &[String] {
@@ -444,6 +478,79 @@ impl<'a> Weights<'a> {
         dense.sort_unstable();
         dense.dedup();
         Ok((bf16, dense))
+    }
+
+    fn local_projection(
+        &self,
+        stem: &str,
+        w: &CoreWeights<'_>,
+        k: usize,
+        n: usize,
+        decode: bool,
+    ) -> Result<&Projection<'a>> {
+        ensure!(w.shape == [n, k], "Glimmer {stem} FITQ shape");
+        ensure!(
+            w.side == TrellisSide::Output,
+            "Glimmer K-split projection {stem} must use partial/reduce"
+        );
+        let p = self.programs.get(&geometry(w))
+            .with_context(|| format!("missing Glimmer FITQ program for {stem}"))?;
+        let policy = p.program.policy();
+        ensure!(
+            policy.bits == w.width() && policy.codebook == dense_trellis::codebook(w),
+            "Glimmer {stem} FITQ code disagrees with bound program"
+        );
+        if decode {
+            ensure!(
+                self.fitq_decode.is_int8() == p.has_a8_decode(),
+                "Glimmer FITQ decode policy {} disagrees with bound A8 decode state ({}) for {stem}",
+                self.fitq_decode,
+                p.has_a8_decode()
+            );
+        }
+        Ok(p)
+    }
+
+    fn validate_attention_layer(&self, prefix: &str, key: &A8StackKey) -> Result<()> {
+        ensure!(self.fitq_decode.is_int8(), "Glimmer attention stack requires INT8 decode");
+        let names = ["q", "k", "v", "gate"];
+        ensure!(key.widths().len() == names.len(), "Glimmer attention stack projection count");
+        for (name, &n) in names.into_iter().zip(key.widths()) {
+            let stem = format!("{prefix}.self_attn.{name}_proj");
+            let w = self.dense.get(&stem).with_context(|| format!("missing Glimmer projection {stem}"))?;
+            self.local_projection(&stem, w, key.input(), n, true)?;
+            ensure!(
+                w.width() == key.bits() && dense_trellis::codebook(w) == key.codebook(),
+                "Glimmer {stem} FITQ code disagrees with attention stack"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn project_attention_stack(
+        &self,
+        prefix: &str,
+        rows: usize,
+        input: Buffer,
+        outputs: [Buffer; 4],
+        header: Option<DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<bool> {
+        let Some(stack) = &self.attention_stack else { return Ok(false) };
+        ensure!(rows <= self.decode_width, "Glimmer attention stack row capacity");
+        let scratch = &self.scratch.as_ref().context("missing FITQ scratch")?.buffers;
+        let projection = |name: &str| self.dense.get(&format!("{prefix}.self_attn.{name}_proj"))
+            .context("missing Glimmer attention stack projection");
+        let weights = [projection("q")?, projection("k")?, projection("v")?, projection("gate")?];
+        let payloads = weights.map(|w| w.payload.buffer);
+        let svhs = weights.map(|w| w.svh.buffer);
+        stack.launch_planar(rows, A8StackBuffers {
+            input, suh: weights[0].suh.buffer, payloads: &payloads, svhs: &svhs,
+            scratch: *scratch.get("a8_decode").context("missing INT8 scratch")?,
+            accumulator: *scratch.get("accumulator").context("missing INT8 accumulator")?,
+            output: &outputs,
+        }, header, stream)?;
+        Ok(true)
     }
 
     // Keep each input-split partial in FP32. FITQ reduces the raw core,
@@ -628,12 +735,7 @@ impl<'a> Weights<'a> {
             "Glimmer {stem} workspace"
         );
         if let Some(w) = self.dense.get(stem) {
-            ensure!(w.shape == [n, k], "Glimmer {stem} FITQ shape");
-            ensure!(
-                w.side == TrellisSide::Output,
-                "Glimmer K-split projection {stem} must use partial/reduce"
-            );
-            let p = &self.programs[&geometry(w)];
+            let p = self.local_projection(stem, w, k, n, !prefill)?;
             let scratch = self.scratch.as_ref().context("missing FITQ scratch")?;
             if prefill {
                 ensure!(
@@ -656,12 +758,6 @@ impl<'a> Weights<'a> {
                     rows <= self.decode_width,
                     "Glimmer decode row count {rows} exceeds admitted decode width {} for {stem}",
                     self.decode_width
-                );
-                ensure!(
-                    self.fitq_decode.is_int8() == p.has_a8_decode(),
-                    "Glimmer FITQ decode policy {} disagrees with bound A8 decode state ({}) for {stem}",
-                    self.fitq_decode,
-                    p.has_a8_decode()
                 );
                 if self.fitq_decode.is_int8() {
                     p.local_a8_decode_live(rows, input, w, scratch, out, step_header, stream)
@@ -1103,12 +1199,16 @@ mod fitq_a8_tests {
                 )?,
             };
             let mut weights = Weights {
+                attention_stack: None,
                 projections: empty_proj,
                 exact: BTreeMap::new(),
                 dense: alloc_dense(
                     device,
                     &[
                         ("layer0.self_attn.q_proj", 256, 128, TrellisSide::Output),
+                        ("layer0.self_attn.k_proj", 256, 128, TrellisSide::Output),
+                        ("layer0.self_attn.v_proj", 256, 128, TrellisSide::Output),
+                        ("layer0.self_attn.gate_proj", 256, 128, TrellisSide::Output),
                         ("layer0.self_attn.o_proj", 128, 256, TrellisSide::Input),
                     ],
                 )?,
@@ -1120,6 +1220,34 @@ mod fitq_a8_tests {
                 decode_width,
                 device,
             };
+
+            // All four projections share a program. The last one's actual
+            // weights must still match the admitted stack before any enqueue.
+            let key = A8StackKey::new(256, vec![128; 4], 6, "fitq_q4k6").unwrap().planar();
+            if dec_policy.is_int8() {
+                weights.validate_attention_layer("layer0", &key)?;
+                let other = A8StackKey::new(256, vec![128; 4], 4, "fitq_t4").unwrap().planar();
+                assert!(weights.validate_attention_layer("layer0", &other).is_err());
+                let gate = "layer0.self_attn.gate_proj";
+                for (n, side, bits, book) in [
+                    (256, TrellisSide::Output, FITQ_Q4K6, Exl3Codebook::FitqF32),
+                    (128, TrellisSide::Input, FITQ_Q4K6, Exl3Codebook::FitqF32),
+                    (128, TrellisSide::Output, 4, Exl3Codebook::FitqF32),
+                    (128, TrellisSide::Output, FITQ_Q4K6, Exl3Codebook::Mcg),
+                ] {
+                    let w = weights.dense.get_mut(gate).unwrap();
+                    (w.shape[0], w.side, w.bits, w.codebook) = (n, side, bits, book);
+                    assert!(weights.validate_attention_layer("layer0", &key).is_err());
+                }
+                weights.dense.get_mut(gate).unwrap().codebook = Exl3Codebook::FitqF32;
+                weights.validate_attention_layer("layer0", &key)?;
+            } else {
+                assert!(weights.validate_attention_layer("layer0", &key).is_err());
+                weights.fitq_decode = fitq_decode::Policy::Int8;
+                let error = weights.validate_attention_layer("layer0", &key).unwrap_err();
+                assert!(error.to_string().contains("bound A8 decode state"));
+                weights.fitq_decode = dec_policy;
+            }
 
             let events_for = |call: &mut dyn FnMut() -> Result<()>| -> Result<String> {
                 let before = fixture.events()?.len();

@@ -1619,10 +1619,11 @@ pub fn spark_pool_layout(
 }
 
 /// Plan the exact executable resident layout for a deterministic subset of experts
-/// (`resident_experts`, strictly sorted unique indices in `0..E`, non-empty, `<= 511`)
+/// (`resident_experts`, strictly sorted unique indices in `0..E`, non-empty, no more than its
+/// [`local_slot_cap`](cuteafd_core::expert_cache::local_slot_cap))
 /// in one FITQ 2.0 slot-ABI routed layer on a coordinator rank (`#1520` Step 2).
 ///
-/// When `resident_experts` covers all `0..E` experts (`len == E <= 511`), this produces
+/// When `resident_experts` covers all `0..E` experts (`len == E <= 512`), this produces
 /// a complete slot-ABI layer (`resident_experts: None`, `skip_spark_wave == true`).
 /// When `0 < len < E`, cold experts receive `-1` in `descriptor_map`, only resident
 /// experts' weight tiles and row scales are staged, and expert-indexed rotations keep
@@ -1647,16 +1648,10 @@ pub fn plan_partial_routed_layer_staging(
         "{layer_prefix}: partial-residency FITQ 2.0 staging requires at least one resident expert"
     );
     ensure!(
-        resident_experts.len() <= cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
-        "{layer_prefix}: partial-residency FITQ 2.0 v1 cap is <= {} experts, got {}",
-        cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
-        resident_experts.len()
-    );
-    ensure!(
         resident_experts.windows(2).all(|w| w[0] < w[1]),
         "{layer_prefix}: partial-residency resident_experts must be strictly sorted and unique"
     );
-    plan_routed_layer_staging_inner(
+    let plan = plan_routed_layer_staging_inner(
         view,
         layer_prefix,
         world,
@@ -1667,7 +1662,15 @@ pub fn plan_partial_routed_layer_staging(
         a8,
         tile_order,
         Some(resident_experts),
-    )
+    )?;
+    let cap = cuteafd_core::expert_cache::local_slot_cap(plan.experts);
+    ensure!(
+        resident_experts.len() <= cap,
+        "{layer_prefix}: the card caches at most {cap} of {} FITQ 2.0 experts, got {}",
+        plan.experts,
+        resident_experts.len()
+    );
+    Ok(plan)
 }
 
 /// Materialize FITQ 2.0 slot-ABI staging plans (full or partial) for every `S`-cached

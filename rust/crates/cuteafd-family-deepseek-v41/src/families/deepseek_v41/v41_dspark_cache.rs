@@ -265,6 +265,14 @@ impl<'a> DsparkWindow<'a> {
         self.slots[slot].end = None;
         Ok(())
     }
+    /// Clear committed ring state on an idle admitted slot so a subsequent CED decoder
+    /// replay (`>= 128` tokens later) can seed a fresh 128-row tail window.
+    pub fn reset_unseeded(&mut self, lease: WindowLease) -> Result<()> {
+        let slot = self.validate(lease)?;
+        self.access.writable(slot)?;
+        self.slots[slot].end = None;
+        Ok(())
+    }
     #[cfg(test)]
     pub fn ring_for_test(&self) -> CuteafdDeviceBuffer { self.ring.buffer }
     /// Stable BF16 [source_rows,512] destination for normalized, RoPE-applied KV.

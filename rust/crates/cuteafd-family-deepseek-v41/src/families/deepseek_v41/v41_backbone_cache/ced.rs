@@ -119,6 +119,44 @@ impl BackboneCache<'_> {
         r.version += 1;
         Ok(())
     }
+    /// Transition a committed `CachePhase::Full` request (e.g. right after capturing an
+    /// intermediate prefix snapshot point) back into `CachePhase::Encoder { target: prompt_end }`
+    /// when the next segment covers the full 128-row decoder window (`prompt_end - end >= 128`).
+    /// Encoder windows (`0..20`) and compressed sources (`0..4`, including odd carry) keep their
+    /// committed state at `end`; decoder windows (`20..40`) reset to fresh for the final replay.
+    pub fn continue_encoder(&mut self, lease: CacheLease, prompt_end: u64) -> Result<()> {
+        let end = self.committed_end(lease)?;
+        let r = self.request(lease)?;
+        ensure!(
+            end > 0
+                && prompt_end <= 1048576
+                && prompt_end.saturating_sub(end) >= 128
+                && r.phase == CachePhase::Full
+                && r.publication.is_empty(),
+            "encoder continuation requires a complete frontier with at least 128 remaining tokens"
+        );
+        let version = r
+            .version
+            .checked_add(1)
+            .context("cache version exhausted")?;
+        let windows = r.windows;
+        for layer in 20..40 {
+            let device = self.windows[layer].device;
+            if let Err(error) =
+                device.run(|| self.windows[layer].get_mut().reset_for_replay(windows[layer]))
+            {
+                if let Err(cleanup) = self.release(&[lease]) {
+                    tracing::error!(%cleanup, "revoking failed encoder continuation reset");
+                }
+                return Err(error);
+            }
+        }
+        let r = self.requests[lease.slot].as_mut().unwrap();
+        r.phase = CachePhase::Encoder { target: prompt_end };
+        r.version = version;
+        self.committed_end(lease)?;
+        Ok(())
+    }
     /// Start the final-window decoder replay only after every encoder/global
     /// source has reached the prompt end. Failure revokes the whole admission.
     pub fn begin_decoder_replay(&mut self, lease: CacheLease) -> Result<u64> {

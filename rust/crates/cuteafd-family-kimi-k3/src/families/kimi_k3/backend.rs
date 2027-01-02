@@ -403,7 +403,7 @@ mod tests {
 
     fn live_prefix_restores(backend: &KimiBackend<'_, '_>, source: &[u32]) -> Result<()> {
         use cuteafd_engine::prefix::{After, SnapshotKind};
-        use cuteafd_hostcache::{config::Config, copy::{CopyEngine, Stream as CopyStream}};
+        use cuteafd_hostcache::{config::Config, copy::Stream as CopyStream};
         let family = backend.engine.prefix_family()?;
         let layout = family.layout();
         let draft = backend.engine.native_draft().context("live prefix gate requires DFlash2")?;

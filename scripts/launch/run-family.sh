@@ -2072,6 +2072,13 @@ case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2"
 # The plan never raises V4.1's mark budget: its marks are small. A set one reaches the plan and the server.
 local -a v41_mark_args
 release_mark_args v41_mark_args "$(get PREFIX_CACHE_MARK_MIB)"
+v41_prefix_points="$(family_prefix_points deepseek_v41)"
+if [[ -n "$v41_prefix_points" ]]; then
+  [[ "$v41_prefix_points" != auto ]] || v41_prefix_points="" # the server's own default
+  v41_prefix_points="$(get PREFIX_POINT_BOUNDARIES "$v41_prefix_points")"
+  [[ -z "$v41_prefix_points" || "$v41_prefix_points" == auto || "$v41_prefix_points" =~ ^[0-9]+$ ]] ||
+    release_die "PREFIX_POINT_BOUNDARIES must be auto or a non-negative integer"
+fi
 [[ "$MAX_CONTEXT_TOKENS" == auto ]] || { [[ "$MAX_CONTEXT_TOKENS" =~ ^[1-9][0-9]{0,6}$ ]] && ((MAX_CONTEXT_TOKENS <= 1048576)); } || release_die "MAX_CONTEXT_TOKENS must be auto or in 1..1048576"
 [[ "$MAX_OUTPUT_TOKENS" =~ ^-?[0-9]+$ ]] || release_die "MAX_OUTPUT_TOKENS must be an integer (<= 0: bounded only by the context)"
 [[ "$PREFILL_BATCH_TOKENS" =~ ^[0-9]+$ ]] && ((PREFILL_BATCH_TOKENS >= 80 && PREFILL_BATCH_TOKENS <= 4096)) || release_die "PREFILL_BATCH_TOKENS must be in 80..4096"
@@ -2860,6 +2867,7 @@ args+=("${api_args[@]}")
 args+=(--http-queue-depth "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" --http-queue-wait-ms "$HTTP_QUEUE_WAIT_MS")
 [[ "$RTX_EXPERT_LAYERS" == auto ]] || args+=(--rtx-expert-layers "$RTX_EXPERT_LAYERS")
 args+=(--host-cache-bytes "$HOST_CACHE_BYTES")
+[[ -z "${v41_prefix_points:-}" ]] || args+=(--prefix-point-boundaries "$v41_prefix_points")
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || args+=(--host-cache-placement "$v41_host_cache_placement")
 [[ "${v41_kv_tier:-off}" == off ]] || args+=(--kv-tier "$v41_kv_tier")
 [[ -z "$KV_POOL_SIZE" ]] || args+=(--kv-pool-size "$KV_POOL_SIZE")

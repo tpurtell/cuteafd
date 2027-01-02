@@ -467,3 +467,23 @@ def test_exl3_dispatch_removes_serving_environment_before_spawn(invocation, monk
     monkeypatch.setattr(builtins, '__import__', observe)
     compiler.main()
     assert calls == [{'predicted': {}, 'record_inputs': True}]
+
+
+def test_installed_exl3_prediction_holds_a_slot_before_export(slots, monkeypatch):
+    import package_exl3_aot as package
+
+    monkeypatch.setattr(sys, "argv", ["package_exl3_aot.py", "build", "--role", "coordinator",
+                                     "--metadata-only", "--installed-prediction", "--output", str(slots / "plan")])
+    calls = []
+
+    def predict(args):
+        assert args.metadata_only
+        with (slots / "0.lock").open() as handle, pytest.raises(BlockingIOError):
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        calls.append(args.output)
+
+    monkeypatch.setattr(package, "build", predict)
+    package.main()
+    assert calls == [slots / "plan"]
+    with (slots / "0.lock").open() as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

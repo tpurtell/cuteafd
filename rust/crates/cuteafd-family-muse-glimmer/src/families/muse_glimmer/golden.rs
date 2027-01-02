@@ -2231,12 +2231,13 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         let proj = d.run(|| {
             programs[rank].load_matching(|s| attn_filter.matches(s))?;
             if !layouts[rank].dense.is_empty() {
-                let filter = FitqProgramFilter::for_rank(
+                let filter = FitqProgramFilter::for_package(
                     &layouts[rank].dense,
                     world == 2,
                     fitq_prefill.dense(),
                     fitq_decode.is_int8(),
-                );
+                    programs[rank].family_metadata("dense_trellis_k6")?,
+                )?;
                 programs[rank].load_matching(|s| filter.matches(s))?;
             }
             ExactProjections::load(&programs[rank], &layouts[rank], width, prefill)
