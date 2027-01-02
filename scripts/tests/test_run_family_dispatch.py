@@ -1641,6 +1641,12 @@ if "--resolve-settings-only" in args:
         # every other record is refused unless the fixture says this build serves its K2 lane.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        if checkpoint.get("model_type") == "lfm3":
+            if os.environ.get("STUB_NO_RECORD_PROGRAMS"):
+                print("missing lfm3_tp1_conv_commit", args[args.index("--speculator") + 1], named, file=sys.stderr)
+                sys.exit(2)
+            print(json.dumps({}))
+            sys.exit(0)
         if "gdp" in checkpoint and "hybrid_layer_pattern" in checkpoint and "GQA_KV_CACHE" in named:
             if os.environ.get("STUB_NO_RECORD_PROGRAMS"):
                 print(f"Error: missing NemoChonk K1 export for {named}", file=sys.stderr)
@@ -4818,6 +4824,19 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
         assert token in plan, (token, plan)
     for token in env_checks:
         assert token in result.stderr, (token, result.stderr)
+
+
+def test_lfm3_wide_restart_checks_replay_before_stopping(tmp_path):
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nCONCURRENCY=16\nDECODE_ROWS=128\nDRAFT_LENGTH=7\n",
+        restart=True, extra_env={"STUB_NO_RECORD_PROGRAMS": "1"},
+    )
+    assert result.returncode != 0 and "missing lfm3_tp1_conv_commit dflash2" in result.stderr, result.stderr
+    for setting in ["RTX_GPUS=1", "CONCURRENCY=16", "DECODE_ROWS=128", "DRAFT_LENGTH=7"]:
+        assert setting in result.stderr
+    _nothing_stopped(result)
+    assert not _deployment_plans(result)
 
 
 def test_lfm3_peer_graph_hooks_reach_plan_and_serve(tmp_path):

@@ -4858,6 +4858,13 @@ if [[ "$family" == muse_glimmer ]]; then
 fi
 if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
+  # Check the requested width and both DFlash2 replay kernels before stopping the old coordinator.
+  if ((restart && !dry_run)) && [[ -n "$decode_rows" && "$decode_rows" != auto ]]; then
+    lfm3_check_cfg=("RTX_GPUS=$plan_rtx" "CONCURRENCY=$effective_concurrency" "DECODE_ROWS=$decode_rows"
+      "GQA_KV_CACHE=$dense_gqa_kv" "SWA_KV_CACHE=$dense_swa_kv")
+    [[ -z "${draft_length:-}" ]] || lfm3_check_cfg+=("DRAFT_LENGTH=$draft_length")
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check "${lfm3_check_cfg[@]}"
+  fi
   if [[ "$speculator" != dflash2 && -n "$(get DRAFT_KV_CACHE)" ]]; then
     echo "note: DRAFT_KV_CACHE=$lfm3_draft_kv is ignored with SPECULATOR=off" >&2
   fi
