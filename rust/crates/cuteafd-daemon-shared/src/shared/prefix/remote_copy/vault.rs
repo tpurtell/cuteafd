@@ -3,6 +3,9 @@
 //! read authorizes a *subsequent* launch on the destination owner GPU only.
 //! Prequeued graph consumers need a separate visibility primitive.
 
+#[cfg(feature = "dev-gather1519")]
+mod gather;
+
 use super::*;
 use crate::shared::memory::device::{Event as DeviceEvent, Stream as DeviceStream};
 use crate::shared::prefix::HostCopyEngine;
@@ -140,6 +143,12 @@ enum Demand {
     Seal,
     Restore,
     Records,
+    #[cfg(feature = "dev-gather1519")]
+    Command,
+    #[cfg(feature = "dev-gather1519")]
+    Ack,
+    #[cfg(feature = "dev-gather1519")]
+    GatherRead,
 }
 
 impl Demand {
@@ -147,11 +156,21 @@ impl Demand {
         match self {
             Self::Seal | Self::Restore => Class::Prefix,
             Self::Records => Class::Miss,
+            #[cfg(feature = "dev-gather1519")]
+            Self::Command | Self::Ack | Self::GatherRead => Class::Miss,
         }
     }
 
     fn store(self) -> bool {
         self == Self::Seal
+    }
+
+    fn writes(self) -> bool {
+        #[cfg(feature = "dev-gather1519")]
+        if self == Self::Command {
+            return true;
+        }
+        self.store()
     }
 }
 
@@ -235,7 +254,7 @@ impl<'a> Batch<'a> {
         self.producers_ready = true;
         for group in &mut self.groups {
             let device = devices[group.dev];
-            group.waiting = Some(if self.demand.store() {
+            group.waiting = Some(if self.demand.writes() {
                 budget.waiting_write(self.demand.class(), device)
             } else {
                 budget.waiting(self.demand.class(), device)
@@ -313,10 +332,25 @@ pub(super) struct VaultState<'a> {
     scratch: Batch<'a>,
     blocks: Vec<u64>,
     chain: Vec<TransferOp>,
+    #[cfg(feature = "dev-gather1519")]
+    gather: Option<gather::Gather>,
 }
 
 impl VaultState<'_> {
+    #[cfg(feature = "dev-gather1519")]
+    pub(super) fn quarantine_gather(&mut self) {
+        if let Some(gather) = &mut self.gather {
+            for slot in &mut gather.slots {
+                slot.ctrl.quarantine();
+            }
+        }
+    }
+
     pub(super) fn drained<B: RemoteArenaBackend>(&mut self, ranks: &[RemoteRankEndpoint<B>]) {
+        #[cfg(feature = "dev-gather1519")]
+        if ranks.iter().any(|r| !r.engine.is_drain_quiescent()) {
+            self.quarantine_gather();
+        }
         for batch in &mut self.tickets {
             batch.groups.clear();
             for pending in batch.inflight.drain(..) {
@@ -347,6 +381,10 @@ impl VaultState<'_> {
         inv.host(&format!("{name}.tickets"), &self.tickets)?;
         inv.host(&format!("{name}.blocks"), &self.blocks)?;
         inv.host(&format!("{name}.chain"), &self.chain)?;
+        #[cfg(feature = "dev-gather1519")]
+        if let Some(gather) = &self.gather {
+            gather.receipts(inv, &name)?;
+        }
         for (i, t) in self.tickets.iter().chain([&self.scratch]).enumerate() {
             let n = format!("{name}.batch{i}");
             inv.host(&format!("{n}.slots"), &t.slots)?;
@@ -530,6 +568,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             scratch: Batch::new(limits.ops_per_ticket, groups)?,
             blocks: reserved(limits.ops_per_ticket)?,
             chain: reserved(REMOTE_ARENA_MAX_CHAIN)?,
+            #[cfg(feature = "dev-gather1519")]
+            gather: None,
         });
         // The prefix attachment checks every rank with port_budget_fits
         // before joining any of them. Only publish the new partition after
@@ -1031,7 +1071,7 @@ impl Group {
         debug_assert!(self.waiting.is_some());
         let start = inflight.len();
         for op in chain.iter() {
-            let credit = if demand.store() {
+            let credit = if demand.writes() {
                 budget.try_write(demand.class(), device, chain.iter().map(|op| op.bytes as usize).sum())
             } else {
                 // reserve_vaults checked the physical rank against MAX_SPARK_WORLD.
@@ -1043,11 +1083,11 @@ impl Group {
                 id: None,
                 credit,
             });
-            if demand.store() {
+            if demand.writes() {
                 break;
             }
         }
-        if !demand.store() {
+        if !demand.writes() {
             chain.truncate(inflight.len() - start);
         }
     }
@@ -1097,6 +1137,16 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                     i += 1;
                 }
             }
+            #[cfg(feature = "dev-gather1519")]
+            if matches!(batch.demand, Demand::Command | Demand::Ack) {
+                ensure!(
+                    batch.started.elapsed() < state.limits.timeout,
+                    "gather ticket deadline expired"
+                );
+                if !batch.pending() {
+                    state.gather.as_mut().context("missing gather state")?.advance(batch)?;
+                }
+            }
             ensure!(
                 !batch.pending() || batch.started.elapsed() < state.limits.timeout,
                 "KV vault transfer deadline expired"
@@ -1124,10 +1174,16 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                 }
                 let rank = &mut self.ranks[group.rank].engine;
                 let idle = rank.outstanding_read_bytes() == 0;
-                let opcode = if batch.demand.store() {
+                let opcode = if batch.demand.writes() {
                     // Leave backpressure in the ticket, ahead of the rank SQ.
                     // A queued prefix save must not accumulate more vault chains.
                     if rank.pending_ops_len() != 0 {
+                        continue;
+                    }
+                    #[cfg(feature = "dev-gather1519")]
+                    if batch.demand == Demand::Command && rank.in_flight_wrs() != 0 {
+                        // The descriptor payload and ready sequence must fit on
+                        // one idle RC QP. Admission checked both window limits.
                         continue;
                     }
                     let available = rank.config().max_inflight_write_bytes.map_or(
@@ -1138,6 +1194,10 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                         },
                     );
                     group.prepare_chain(&batch.ops, &mut state.chain, available, usize::MAX);
+                    #[cfg(feature = "dev-gather1519")]
+                    if batch.demand == Demand::Command {
+                        ensure!(state.chain.len() == 2, "split gather command");
+                    }
                     RemoteArenaOpcode::Write
                 } else {
                     if (outstanding > 0 && self.active_read_dev_slot != Some(group.dev))
@@ -1153,6 +1213,10 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                         (pacing.max_inflight_read_bytes - outstanding).min(limits.read_bytes),
                         pacing.max_read_chunk_bytes.min(limits.chunk_bytes),
                     );
+                    #[cfg(feature = "dev-gather1519")]
+                    if batch.demand == Demand::Ack && state.chain.first().is_none_or(|op| op.bytes != 4) {
+                        continue;
+                    }
                     state
                         .chain
                         .truncate(state.limits.ops_per_ticket - batch.inflight.len());
@@ -1173,7 +1237,7 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                 for pending in &mut batch.inflight[start..] {
                     pending.id = Some(id);
                 }
-                if !batch.demand.store() {
+                if !batch.demand.writes() {
                     self.active_read_dev_slot = Some(group.dev);
                     outstanding += state
                         .chain

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+dev-gather1519 = ["cuteafd-ffi/dev-gather1519"]
 # Fixture RoCE ports for CPU tests that drive real session handshakes on loopback.
 test-support = []
 

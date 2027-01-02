@@ -641,6 +641,46 @@ impl HostTier {
         retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
         spec: SparkKvTierSpec,
     ) -> SparkKvAttachOutcome<'a, NativeRemoteArenaBackend> {
+        Self::build_spark_inner(
+            library, owners, retained, spec,
+            #[cfg(feature = "dev-gather1519")]
+            None,
+        )
+    }
+
+    /// Attach a dedicated qualification grant using the ordinary two-phase
+    /// rollback, landing probes and port accounting. The caller owns normal
+    /// post-commit KV release after dropping the engine.
+    ///
+    /// # Safety
+    /// Same retained GPU allocation requirements as `build_spark_outcome`.
+    #[cfg(feature = "dev-gather1519")]
+    pub unsafe fn build_gather_qualification<'a>(
+        library: &'a NativeLibrary,
+        owners: Vec<Rc<Allocation<'a>>>,
+        spec: SparkKvTierSpec,
+        layout: cuteafd_core::remote_arena::KvVaultLayout,
+        limits: super::remote_copy::VaultLimits,
+    ) -> Result<(RemoteArenaCopyEngine<'a>, super::remote_copy::KvVault)> {
+        ensure!(spec.per_rank_arena_bytes == cuteafd_ffi::gather1519::GRANT, "wrong gather grant");
+        RemoteArenaCopyEngine::validate_gather(layout, limits, spec.peers.len())?;
+        let mut handle = None;
+        match Self::build_spark_inner(library, owners, Vec::new(), spec, Some((layout, limits, &mut handle))) {
+            SparkKvAttachOutcome::Attached(engine) => Ok((engine, handle.expect("installed gather vault"))),
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => bail!("{reason}"),
+            SparkKvAttachOutcome::Fatal(err) => Err(err),
+        }
+    }
+
+    fn build_spark_inner<'a>(
+        library: &'a NativeLibrary,
+        owners: Vec<Rc<Allocation<'a>>>,
+        retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+        spec: SparkKvTierSpec,
+        #[cfg(feature = "dev-gather1519")]
+        gather: Option<(cuteafd_core::remote_arena::KvVaultLayout, super::remote_copy::VaultLimits,
+                        &mut Option<super::remote_copy::KvVault>)>,
+    ) -> SparkKvAttachOutcome<'a, NativeRemoteArenaBackend> {
         let prep = (|| -> Result<_> {
             ensure!(
                 !spec.peers.is_empty(),
@@ -715,6 +755,8 @@ impl HostTier {
             }
         };
 
+        #[cfg(feature = "dev-gather1519")]
+        let client = if gather.is_some() { client.for_gather_qualification() } else { client };
         attach_spark_kv_outcome(
             &client,
             &control_peers,
@@ -725,6 +767,10 @@ impl HostTier {
                 remote.verify_vault_landings(&rdma_device, rdma_port, probed_port, &probes);
                 if let Some(monitor) = PortBudget::for_port(&rdma_device, rdma_port).monitor() {
                     remote.attach_port_monitor(monitor);
+                }
+                #[cfg(feature = "dev-gather1519")]
+                if let Some((layout, limits, handle)) = gather {
+                    *handle = Some(remote.reserve_gather(layout, limits)?);
                 }
                 Ok(remote)
             },
