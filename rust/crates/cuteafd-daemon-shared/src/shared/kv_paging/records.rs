@@ -23,6 +23,10 @@ pub struct RecordSelection<'a> {
     pub rows: &'a [u64],
 }
 
+/// Construct and retain on the scheduler owner thread. The handoff shares
+/// only the lane's busy bit with the owner-thread runtime. The driver thread
+/// receives a wake flag, never a scratch token.
+///
 /// One exclusive lane allocation. The placement owner supplies a disjoint
 /// registered span, its uniform component geometry and admitted row capacity.
 /// Keep this token with the allocation, including after a failed read.
@@ -203,7 +207,6 @@ pub(super) struct RecordHold {
     addr: u64,
     busy: Rc<Cell<bool>>,
     pub(super) fence: RecordFence,
-    pub(super) previous_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -377,6 +380,25 @@ impl<'a, V> RecordRead<'a, V> {
         Ok(())
     }
 
+    /// Submit a ready chunk and drive it immediately. A terminal poll that
+    /// advances to the next chunk needs no timer either. Park only when a
+    /// drive pass actually leaves the same ticket pending.
+    pub(super) fn poll_until_parked<E: CopyEngine, M>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+    ) -> Result<Option<DeviceRange>, KvPagingError>
+    where
+        V: VaultHandle<E, M>,
+    {
+        loop {
+            let driving = matches!(self.state, State::Pending(_));
+            let ready = self.poll(cache)?;
+            if ready.is_some() || (driving && matches!(self.state, State::Pending(_))) {
+                return Ok(ready);
+            }
+        }
+    }
+
     /// One bounded submit or progress pass. Only the terminal success grants
     /// permission to enqueue a subsequent scatter on the owner GPU.
     pub fn poll<E: CopyEngine, M>(
@@ -455,7 +477,6 @@ impl<V> Drop for RecordRead<'_, V> {
                         snapshot: self.snapshot,
                         addr: self.scratch.range.addr,
                         busy: Rc::clone(&self.scratch.busy),
-                        previous_pending: false,
                         fence: match self.state {
                             State::Pending(ticket) => RecordFence::Cancelled(ticket),
                             _ => RecordFence::Consumer(self.consumer),

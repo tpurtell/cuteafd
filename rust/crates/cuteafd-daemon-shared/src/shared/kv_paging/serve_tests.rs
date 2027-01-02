@@ -854,18 +854,61 @@ fn build_mock_spark_vault<'a>(
 
 #[tokio::test]
 async fn step_record_cancellation_drains_and_visible_reads_follow_gpu_retirement() -> anyhow::Result<()> {
-    run_step_record_read(false).await?;
-    run_step_record_read(true).await
+    run_step_record_read(RecordCase::NoDriver).await?;
+    run_step_record_read(RecordCase::WithDriver).await?;
+    run_step_record_read(RecordCase::BeforeConsumer).await
 }
 
-async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<()> {
+#[tokio::test]
+async fn wedged_record_shutdown_disables_spark_before_any_sibling_release() -> anyhow::Result<()> {
+    run_step_record_read(RecordCase::Wedged).await
+}
+
+#[tokio::test]
+async fn failed_step_records_recycle_only_on_proven_drain() -> anyhow::Result<()> {
+    for cancelled in [false, true] {
+        for quiescent in [false, true] {
+            run_step_record_read(RecordCase::Failure { cancelled, quiescent }).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RecordCase {
+    NoDriver,
+    WithDriver,
+    BeforeConsumer,
+    Wedged,
+    Failure { cancelled: bool, quiescent: bool },
+}
+
+async fn run_step_record_read(case: RecordCase) -> anyhow::Result<()> {
     use records::{RecordScratch, RecordSelection};
+    use cuteafd_transport::remote_arena::MockFault;
+    use cuteafd_hostcache::copy::StubCopyEngine;
+    use std::rc::Rc;
+
+    // Permit faults to be armed after the real Spark store has completed.
+    struct SharedVault<'a>(Rc<RefCell<OwnedSparkServingVault<'a, MockRemoteArenaBackend>>>);
+    impl ServingVault<StubCopyEngine> for SharedVault<'_> {
+        fn backing_tier(&self) -> BackingTier { BackingTier::SparkRdma }
+
+        fn access_vault(
+            &mut self,
+            cache: &mut PrefixCache<StubCopyEngine>,
+            f: &mut dyn FnMut(&mut dyn BackingVault),
+        ) -> Result<(), KvPagingError> {
+            self.0.borrow_mut().access_vault(cache, f)
+        }
+    }
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.configure_memory(&library, 0, 1 << 30)?;
     fixture.immediate_copies(&library)?;
     let stream = DeviceStream::new(Device { library: &library, id: 0 })?;
     let (vault, mem) = build_mock_spark_vault(&library, &stream, 5 * PAGE_STRIDE, 4)?;
+    let vault = Rc::new(RefCell::new(vault));
     let family = SimulatedKvFamily::new(4, TestDeviceMem::Mock(mem.clone()));
     let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine> = PrefixCache::new(
         family.layout(),
@@ -879,13 +922,13 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
     let pending = Arc::new(AtomicBool::new(false));
     let wake = WakeSignal::new();
     let notify = Arc::new(tokio::sync::Notify::new());
-    let driver = if shutdown_before_consumer {
+    let driver = if matches!(case, RecordCase::WithDriver | RecordCase::BeforeConsumer | RecordCase::Wedged) {
         Some(ProgressDriverHandle::spawn_with_shutdown_timeout(
             wake.clone(),
             vec![Box::new(SchedulerWakeParticipant::new(
                 "record-step", Arc::clone(&pending), Arc::clone(&notify),
             ))],
-            HostWait::Block, Duration::from_millis(1), Duration::from_secs(2),
+            HostWait::Block, Duration::from_millis(1), Duration::from_millis(100),
         )?)
     } else {
         None
@@ -895,7 +938,7 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
             mode: KvTierMode::Spark, native_unit_rows: PAGE_ROWS as u16,
             max_restore_units_per_step: 2, max_evict_units_per_step: 2,
         },
-        Box::new(vault), None, Box::new(mapper), driver, wake.clone(), notify, Arc::clone(&pending),
+        Box::new(SharedVault(Rc::clone(&vault))), None, Box::new(mapper), driver, wake.clone(), notify, Arc::clone(&pending),
     )?;
     let tokens: Vec<u32> = (1..=PAGE_ROWS as u32).collect();
     let src = cache.admit_cold(&family, PAGE_ROWS, PAGE_ROWS, |pages| ServingPlacement {
@@ -915,8 +958,72 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
     };
     let selections = [select(&[63]), select(&[3])];
     let event = tier.pin_gpu_step(0, vec![])?;
+    let spark = BackingTier::SparkRdma;
+    let rank = vault.borrow().registry().layout(0)?.bank_location(u64::from(unit.legs[0].slot), 0)?.0;
+    if case == RecordCase::Wedged {
+        // A second unpinned entry would be a valid LRU victim on a healthy tier.
+        let other: Vec<u32> = tokens.iter().rev().copied().collect();
+        let sibling = cache.admit_cold(&family, PAGE_ROWS, PAGE_ROWS, |pages| ServingPlacement {
+            len: PAGE_ROWS, slot: 0, pages, verified_tokens: other.clone(),
+        })?.placement;
+        assert!(cache.capture_media(&family, SnapshotKind::Turn, &other, &[], &sibling, After::default())?);
+        cache.release(&family, &sibling.pages)?;
+        assert_eq!(tier.ensure_capture_room(&mut cache, &family, SnapshotKind::Turn)?, EvictStepResult::Sufficient);
+        assert_eq!(tier.coordinator().vaulted_snapshots().len(), 2);
+        vault.borrow_mut().engine_mut().rank_engine_mut(rank).backend_mut().auto_execute_on_post = false;
+    }
+    if let RecordCase::Failure { quiescent, .. } = case {
+        let mut v = vault.borrow_mut();
+        let backend = v.engine_mut().rank_engine_mut(rank).backend_mut();
+        for qp_idx in 0..4 {
+            backend.push_fault(MockFault::MidChainError { qp_idx, fail_index: 0, status: 12, garbage_opcode: 0xdead_beef });
+            if !quiescent {
+                backend.push_fault(MockFault::FailDrainQp { qp_idx });
+            }
+        }
+    }
+    if matches!(case, RecordCase::Wedged | RecordCase::Failure { .. }) {
+        let cancelled = !matches!(case, RecordCase::Failure { cancelled: false, .. });
+        let clean = matches!(case, RecordCase::Failure { quiescent: true, .. });
+        if cancelled {
+            tokio::select! {
+                biased;
+                result = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(Some(&selections))) =>
+                    panic!("unexpected synchronous result: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(tier.has_blocking_work());
+            // The initial owner poll must drive a post before parking.
+            assert!(vault.borrow().engine().rank_engine(rank).in_flight_read_bytes() > 0);
+            if case != RecordCase::Wedged {
+                tier.poll_and_step(&mut cache, &family)?;
+            }
+        } else {
+            assert!(matches!(tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch,
+                || Ok(Some(&selections))).await, Err(KvPagingError::Transport { quiescent, .. }) if quiescent == clean));
+        }
+        tier.retire_gpu_step(event);
+        if case == RecordCase::Wedged {
+            assert!(tier.has_parked_driver_work());
+            assert!(tier.coordinator().has_droppable_vault_snapshot(spark));
+            assert_eq!(vault.borrow().registry().vault_free_slots(0)?, 2);
+        }
+        let report = tier.shutdown(&mut cache, &family, vec![])?;
+        assert!(matches!(tier.coordinator().tier_health(spark), TierHealth::Down { quiescent, .. } if *quiescent == clean));
+        assert!(matches!(vault.borrow().registry().health(), TierHealth::Down { quiescent, .. } if *quiescent == clean));
+        assert_eq!(report.released_vaulted_snapshots, 0);
+        assert_eq!(report.pending_cleanup_remaining, usize::from(!clean));
+        assert_eq!(scratch.available(), clean);
+        assert_eq!(tier.coordinator().fences().is_buffer_quarantined(staging.addr), !clean);
+        if case == RecordCase::Wedged {
+            assert_eq!(vault.borrow().registry().vault_free_slots(0)?, 2);
+            assert_eq!(vault.borrow().registry().vault_free_slots(1)?, 2);
+        }
+        return Ok(());
+    }
+
     // Dropping before D2H readiness must restore the previous driver flag.
-    if !shutdown_before_consumer {
+    if case == RecordCase::NoDriver {
         tokio::select! {
             biased;
             result = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(None)) =>
@@ -927,6 +1034,9 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
         assert!(scratch.available());
         assert!(!tier.has_blocking_work());
     }
+    // Simulate an independent wake source already armed at discovery.
+    let prior = case == RecordCase::WithDriver;
+    pending.store(prior, Ordering::Release);
     let old_epoch = wake.epoch();
     let mut checks = 0;
     let ready = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || {
@@ -942,8 +1052,12 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
     tier.retire_gpu_step(ConsumerEventId(event.0 + 1));
     assert!(!scratch.available());
     assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
-    if shutdown_before_consumer {
-        assert!(tier.has_parked_driver_work());
+    assert!(!tier.has_parked_driver_work());
+    assert_eq!(pending.load(Ordering::Acquire), prior);
+    tier.poll_and_step(&mut cache, &family)?;
+    assert!(!pending.load(Ordering::Acquire));
+    assert!(tier.has_blocking_work());
+    if case == RecordCase::BeforeConsumer {
         let report = tier.shutdown(&mut cache, &family, vec![])?;
         assert_eq!(report.pending_cleanup_remaining, 1);
         assert_eq!(report.released_vaulted_snapshots, 0);
@@ -951,7 +1065,11 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
         assert!(!scratch.available());
         return Ok(());
     }
+    // A wake source appearing after the handoff must survive retirement.
+    pending.store(!prior, Ordering::Release);
     tier.retire_gpu_step(event);
+    assert_eq!(pending.load(Ordering::Acquire), !prior);
+    tier.poll_and_step(&mut cache, &family)?;
     assert!(!pending.load(Ordering::Acquire));
     assert!(scratch.available());
     assert_eq!(tier.coordinator().vaulted_snapshots()[&snapshot], source);
@@ -962,6 +1080,8 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
     let reversed = [select(&[3]), select(&[63])];
     for shutdown in [false, true] {
         let event = tier.pin_gpu_step(0, vec![])?;
+        pending.store(prior, Ordering::Release);
+        vault.borrow_mut().engine_mut().rank_engine_mut(rank).backend_mut().auto_execute_on_post = false;
         tokio::select! {
             biased;
             result = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(Some(&reversed))) =>
@@ -972,6 +1092,15 @@ async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<
         assert!(!scratch.available());
         assert!(tier.has_blocking_work());
         assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
+        assert_eq!(tier.has_parked_driver_work(), prior);
+        assert!(pending.load(Ordering::Acquire));
+        {
+            let mut v = vault.borrow_mut();
+            assert!(v.engine().rank_engine(rank).in_flight_read_bytes() > 0);
+            let backend = v.engine_mut().rank_engine_mut(rank).backend_mut();
+            for qp in 0..4 { backend.complete_qp(qp, false); }
+            backend.auto_execute_on_post = true;
+        }
         if shutdown {
             assert_eq!(tier.shutdown(&mut cache, &family, vec![])?.released_vaulted_snapshots, 1);
         } else {

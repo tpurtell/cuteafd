@@ -4,8 +4,8 @@
 use super::*;
 use std::time::Instant;
 
-/// Restore the prior driver state on discovery cancellation, an empty miss
-/// list or a preflight failure. After handoff the scheduler owns the wake.
+/// Only an outstanding cancelled ticket needs further scheduler-driven
+/// transport progress. A GPU consumer holds memory without requesting wakes.
 struct MissWake<'s> {
     pending: &'s AtomicBool,
     previous: bool,
@@ -14,9 +14,10 @@ struct MissWake<'s> {
 
 impl Drop for MissWake<'_> {
     fn drop(&mut self) {
-        if let Some(hold) = self.hold.as_mut() {
-            hold.previous_pending = self.previous;
-        } else {
+        if !matches!(
+            self.hold.as_ref().map(|h| h.fence),
+            Some(RecordFence::Cancelled(_))
+        ) {
             self.pending.store(self.previous, Ordering::Release);
         }
     }
@@ -80,7 +81,7 @@ impl<E: CopyEngine, M: Clone + Default> KvTierRuntime<'_, E, M> {
         )?;
         read.handoff_on_drop(armed.hold);
         loop {
-            match read.poll(cache) {
+            match read.poll_until_parked(cache) {
                 Ok(Some(range)) => return Ok(Some(range)),
                 Ok(None) => {
                     let _ = wait().await;
@@ -157,26 +158,46 @@ impl<E: CopyEngine, M: Clone + Default> KvTierRuntime<'_, E, M> {
         cache: &mut PrefixCache<E, M>,
         family: &F,
     ) {
+        let timeout = self.driver.as_ref().map_or(
+            super::super::driver::DEFAULT_SHUTDOWN_TIMEOUT,
+            ProgressDriverHandle::shutdown_timeout,
+        );
         let started = Instant::now();
         while matches!(
             self.record_hold.as_ref().map(|h| h.fence),
             Some(RecordFence::Cancelled(_))
         ) {
+            let epoch = self.wake.epoch();
             self.poll_cancelled_records(cache, family);
             if self.record_hold.is_none() {
                 return;
             }
-            if started.elapsed() >= super::super::driver::DEFAULT_SHUTDOWN_TIMEOUT {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 break;
             }
             self.wake
-                .wait_timeout(self.wake.epoch(), Duration::from_millis(1));
+                .wait_timeout(epoch, remaining.min(Duration::from_millis(1)));
         }
         if let Some(hold) = self.record_hold.take() {
             // Report unresolved cleanup so the outer scheduler retains the
             // GPU owners even if the progress thread itself joined cleanly.
             self.record_quarantined = true;
+            let wedged = matches!(hold.fence, RecordFence::Cancelled(_));
             hold.quarantine(&mut self.coordinator);
+            if wedged {
+                // Invalidate all Spark directory bindings before shutdown
+                // can recycle any other slot on the unproven transport.
+                self.handle_tier_failure(
+                    cache,
+                    family,
+                    BackingTier::SparkRdma,
+                    false,
+                    "cancelled record ticket exceeded the shutdown deadline",
+                    &[],
+                    &[],
+                );
+            }
             tracing::error!("quarantined record staging on shutdown without both fences");
         }
     }
