@@ -697,10 +697,11 @@ mod goal_moves {
 
 /// A server without a request, until nothing wakes it any more.
 fn rest(rig: &mut Rig<'_>) -> Result<()> {
-    loop {
+    for _ in 0..20 {
         rig.idle()?;
         if !rung(rig) { return Ok(()); }
     }
+    anyhow::bail!("the ring keeps the server awake: {:?}", rig.control.status())
 }
 
 /// Whether somebody has rung since the last look.
