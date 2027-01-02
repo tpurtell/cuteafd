@@ -55,7 +55,10 @@ pub(super) fn layout(
         head_rows: heads,
         scratch_bytes: scratch,
         programs: selected,
-    } = programs::inventory(&manifest, ranks, opts.lfm3_kv)?;
+    } = programs::serving_inventory(
+        &manifest, ranks, opts.lfm3_kv,
+        opts.lfm3_drafter_snapshot.as_ref().map(|_| opts.decode_rows as usize),
+    )?;
     let slots = usize::try_from(opts.resolved_concurrency("lfm3"))?;
     ensure!(
         opts.state_slots.is_none_or(|n| n == slots as u64) && opts.prefix_slots.is_none(),

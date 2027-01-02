@@ -659,10 +659,14 @@ pub fn inventory_bms_candidate(manifest: &Value, world: usize, formats: KvFormat
     inventory_inner(manifest, world, formats, true, None)
 }
 
-/// A TP1 sidecar with a drafter records and commits the target convolution
+/// A TP1 target with a drafter records and commits the target convolution
 /// history on decode. These two contracts are independent of prefill capacity.
-pub fn sidecar_inventory(manifest: &Value, formats: KvFormats, draft_rows: Option<usize>) -> Result<Inventory> {
-    inventory_inner(manifest, 1, formats, formats.full.bms_layout().is_some(), draft_rows)
+pub fn serving_inventory(manifest: &Value, world: usize, formats: KvFormats, draft_rows: Option<usize>) -> Result<Inventory> {
+    if draft_rows.is_some() {
+        ensure!(world == 1, "{}", super::draft::ONE_CARD);
+        ensure!(formats.full.bms_layout().is_none(), "{}", super::draft::NO_BMS);
+    }
+    inventory_inner(manifest, world, formats, formats.full.bms_layout().is_some(), draft_rows)
 }
 
 fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool, draft_rows: Option<usize>) -> Result<Inventory> {
@@ -712,7 +716,7 @@ fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool
         RankPrograms::resolve(world, formats, rows, bind)?;
     }
     if let Some(decode_rows) = draft_rows {
-        ensure!(decode_rows > 0 && decode_rows <= heads, "LFM3 sidecar decode rows exceed native capacity");
+        ensure!(decode_rows > 0 && decode_rows <= heads, "LFM3 decode rows exceed the private program manifest");
         SpecPrograms::resolve(|contract| {
             let entry = entries.get(contract.name.as_str())
                 .with_context(|| format!("missing native program {}", contract.name))?;
@@ -1077,7 +1081,7 @@ pub mod tests {
             let mut manifest = synthetic_drafter_manifest(64, 4096);
             let entry = manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
             entry["capacity_rows"] = json!(64);
-            let price = |m: &Value, rows| sidecar_inventory(m, KvFormats::default(), rows);
+            let price = |m: &Value, rows| serving_inventory(m, 1, KvFormats::default(), rows);
             assert!(price(&manifest, Some(64))?.programs.names.iter().any(|n| n == name));
             manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap()["capacity_rows"] = json!(32);
             assert!(price(&manifest, Some(64)).is_err());

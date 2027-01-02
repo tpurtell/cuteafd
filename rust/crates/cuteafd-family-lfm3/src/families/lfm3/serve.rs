@@ -568,6 +568,11 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                         unit_rows,
                         ceiling,
                     )?;
+                    // Include both replay modules in the same pre-weight sample as the target.
+                    if drafter.is_some() {
+                        let replay = programs::SpecPrograms::load(&programs, decode_rows)?;
+                        if probe_live { replay.bind_live(&programs)?; }
+                    }
                     if probe_live {
                         rank.bind_live(&programs, devices.len(), formats)?;
                     }
@@ -1024,7 +1029,7 @@ pub fn static_sidecar_sizing(
             continue;
         }
         let plan = StaticSidecarPlan::new(&spec, &checkpoint, sms as usize)?;
-        let native = programs::sidecar_inventory(&manifest, plan.launch.formats,
+        let native = programs::serving_inventory(&manifest, 1, plan.launch.formats,
             plan.drafter.as_ref().map(|_| plan.launch.decode_rows))?;
         ensure!(plan.launch.prefill_rows <= native.rows as u64 && plan.launch.decode_rows <= native.head_rows,
             "LFM3 sidecar rows exceed native capacities");
@@ -1319,6 +1324,9 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 |_| {
                     let (_rank, bytes) =
                         programs::RankPrograms::load(&programs, 1, formats, unit_rows, ceiling)?;
+                    if plan.drafter.is_some() {
+                        programs::SpecPrograms::load(&programs, decode_rows)?;
+                    }
                     scratch = scratch.max(bytes);
                     Ok(())
                 },
@@ -2328,7 +2336,7 @@ mod tests {
         assert_eq!(drafter.mark_rings, 0, "device-only sidecar marks hold only the target");
         assert_eq!(on.kv_bytes, off.kv_bytes);
         eprintln!("static sidecar sizing with drafting off {off:?}, on {on:?}");
-        let native = programs::sidecar_inventory(&manifest, plan.launch.formats,
+        let native = programs::serving_inventory(&manifest, 1, plan.launch.formats,
             plan.drafter.as_ref().map(|_| plan.launch.decode_rows))?;
         let admitted = plan.admit(&checkpoint, &[(90 << 30, 96 << 30)], None,
             crate::shared::prefix::budget::HostMemory { total: 128 << 30, available: 96 << 30 },

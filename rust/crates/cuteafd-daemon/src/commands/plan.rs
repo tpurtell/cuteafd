@@ -435,6 +435,34 @@ fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result
         .with_context(|| format!("NemoChonk K1 KV check failed in {}", path.display()))
 }
 
+/// Check explicit LFM3 budgets before restart, while the previous service still holds its memory.
+fn check_lfm3_decode_rows(args: &PlanArgs) -> Result<()> {
+    use cuteafd_loader_lfm3::families::lfm3::{draft, programs};
+    let Some(rows) = args.decode_rows.as_option() else { return Ok(()) };
+    let drafting = args.speculator == "dflash2";
+    anyhow::ensure!(!drafting || args.rtx == 1, "{}", draft::ONE_CARD);
+    let concurrency = if args.concurrency == 0 {
+        cuteafd_core::serving_capacity::default_concurrency(coordinator_bytes(args))
+    } else { args.concurrency };
+    cuteafd_core::concurrency::validate("lfm3", concurrency)?;
+    let rows = cuteafd_loader_plan::plan::resolve_decode_rows(
+        "lfm3",
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
+            requested: Some(rows),
+            concurrency,
+            decode_lanes: 1,
+            rtx_gpus: args.rtx,
+            draft_length: if drafting { args.draft_length } else { Some(0) },
+        },
+    )? as usize;
+    let path = args.workspace_manifest.as_deref()
+        .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let manifest = programs::manifest(path).with_context(|| format!("reading {}", path.display()))?;
+    let native = programs::serving_inventory(&manifest, args.rtx, args.kv.lfm3, drafting.then_some(rows))?;
+    anyhow::ensure!(rows <= native.head_rows, "LFM3 decode rows exceed the private program manifest");
+    Ok(())
+}
+
 /// [`check_record_programs`] for a GLM Flash launch.
 fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::Path,
     manifest: Option<&std::path::Path>) -> Result<()> {
@@ -2025,6 +2053,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     args.fitq_prefill.check_selected(&snapshot, family, codebook, view.as_ref().and_then(|v| v.declared_view()))?;
     args.fitq_decode.check_checkpoint(&snapshot, family, codebook)?;
     if args.resolve_settings_only {
+        if family == "lfm3" { check_lfm3_decode_rows(&args)?; }
         if family == "nemochonk" { check_nemochonk_record(&args, &family_config)?; }
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
@@ -6049,6 +6078,28 @@ mod tests {
             request.decode_rows = DecodeRowsSetting::explicit(128);
         })
         .unwrap();
+        // A wide head alone cannot cover DFlash2. Both replay programs must cover the selected budget.
+        for name in ["lfm3_tp1_conv_spec", "lfm3_tp1_conv_commit"] {
+            let mut short = synthetic_drafter_manifest(128, 4096);
+            let entry = short["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
+            entry["capacity_rows"] = serde_json::json!(64);
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_vec(&short).unwrap()).unwrap();
+            for probe in [false, true] {
+                let check = |manifest, rows, concurrency| run(manifest, &|request| {
+                    request.resolve_settings_only = probe;
+                    request.layout = !probe;
+                    request.concurrency = concurrency;
+                    request.decode_rows = DecodeRowsSetting::explicit(rows);
+                });
+                check(&manifest_128, 128, 8).unwrap();
+                check(&path, 64, 8).unwrap();
+                let short = check(&path, 128, 8).unwrap_err();
+                assert!(short.contains(name), "probe={probe}: {short}");
+                let low = check(&manifest_128, 128, 4).unwrap_err();
+                assert!(low.contains("exceeds boot verify demand 64"), "probe={probe}: {low}");
+            }
+        }
         // Narrow manifest fails closed when 128 rows are requested.
         let narrow = run(&manifest_64, &|request| {
             request.concurrency = 16;
