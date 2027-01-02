@@ -417,7 +417,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         // resolve to exact graphs before an Auto encoder is selected).
         cuteafd_bench::context::set_resolved("decode-graph-buckets", if engine.bucketed { "on" } else { "off" });
         tracing::info!(reserves = ?reserves, "Qwen graph reserves");
-        engine.warm_decode_graphs(max_sequences, !matches!(draft, Drafts::None))?;
+        let drafts = !matches!(draft, Drafts::None);
+        engine.warm_decode_graphs(max_sequences, drafts)?;
+        engine.prewarm_heads(max_sequences, drafts, prefix.reserve.kv_decode_reserve_chunk as u64)?;
         crate::shared::memory_report::log("qwen4/graphs");
         if let Ok(path) = std::env::var("CUTEAFD_QWEN4_PADDING_TOKENS") {
             let bytes = std::fs::read(&path).with_context(|| format!("Qwen graph parity tokens {path}"))?;
