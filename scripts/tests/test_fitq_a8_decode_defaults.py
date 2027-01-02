@@ -459,7 +459,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
         "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (14, 4), "nemochonk": (90, 8), "glimmer": (20, 0), "glm54": (28, 8), "ling33": (28, 12), "v41_fitq": (24, 0)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (14, 4), "nemochonk": (90, 8), "glimmer": (20, 4), "glm54": (28, 8), "ling33": (28, 12), "v41_fitq": (24, 0)}
     for bits, book in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
         assert [2048, 2048, 1, bits, book] in needs["qwen4moe"]["matrices"]
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
