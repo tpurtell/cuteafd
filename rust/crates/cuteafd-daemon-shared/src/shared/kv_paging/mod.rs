@@ -37,6 +37,7 @@ pub mod admission;
 pub mod driver;
 pub mod manager;
 pub mod marks;
+pub mod records;
 pub mod serve;
 pub mod tx;
 pub mod vault;

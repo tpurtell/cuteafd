@@ -2,6 +2,7 @@
 //! [`SparkPrefixVault`]) and coordinator Host DDR5 pinned backing ([`HostDdr5Vault`]).
 
 use super::admission::{ComponentVaultSpec, FamilyKvTierSpec};
+use super::records::LeasedRecords;
 use super::tx::BackingTicket;
 use super::{BackingTier, KvPagingError, TierHealth};
 use crate::shared::prefix::remote_copy::{
@@ -223,6 +224,11 @@ pub trait BackingVault {
 
     /// Step 2 (Restore): Submit `fetch_pages` for one component leg.
     fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError>;
+
+    /// Read a leased subset into compact owner staging without migrating the source.
+    fn submit_records(&mut self, _batch: &LeasedRecords<'_>) -> Result<BackingTicket, KvPagingError> {
+        Err(KvPagingError::Rejected("vault does not support leased record reads".into()))
+    }
 
     /// Drive one non-blocking transport progress pass (CQ poll + paced refill).
     fn drive(&mut self) -> Result<(), KvPagingError>;
@@ -948,6 +954,28 @@ impl<B: RemoteArenaBackend> BackingVault for SparkRdmaVault<'_, '_, B> {
             });
         }
         match self.engine.vault_transport().fetch_pages(handle, fetches) {
+            Ok(ticket) => Ok(BackingTicket::Spark(ticket)),
+            Err(VaultError::Rejected(msg)) => Err(KvPagingError::Rejected(msg)),
+            Err(VaultError::Transport { quiescent, reason }) => {
+                self.registry.mark_down(quiescent, reason.clone());
+                Err(KvPagingError::Transport { quiescent, reason })
+            }
+        }
+    }
+
+    fn submit_records(&mut self, batch: &LeasedRecords<'_>) -> Result<BackingTicket, KvPagingError> {
+        if let TierHealth::Down { quiescent, reason } = self.registry.health() {
+            return Err(KvPagingError::TierDown {
+                tier: BackingTier::SparkRdma,
+                quiescent: *quiescent,
+                reason: reason.clone(),
+            });
+        }
+        let (binding, device, fetch) = batch.parts();
+        let id = binding.vault_id;
+        let handle = self.registry.handle(id)?;
+        self.registry.slots[id as usize].validate_reserved(id, binding.slot, binding.generation)?;
+        match self.engine.vault_transport().fetch_owner_records(handle, fetch, device) {
             Ok(ticket) => Ok(BackingTicket::Spark(ticket)),
             Err(VaultError::Rejected(msg)) => Err(KvPagingError::Rejected(msg)),
             Err(VaultError::Transport { quiescent, reason }) => {
