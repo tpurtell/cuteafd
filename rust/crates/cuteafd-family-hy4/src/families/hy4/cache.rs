@@ -17,7 +17,7 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader_hy4::{families::hy4::execution::CacheLayout, families::hy4::execution::INDEX_PAGE_BYTES};
+use cuteafd_loader_hy4::{families::hy4::execution::CacheLayout, families::hy4::execution::HOST_TAIL_BYTES, families::hy4::execution::INDEX_PAGE_BYTES};
 use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::{BmsStaging, MlaKvLayout};
 use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
@@ -43,6 +43,9 @@ pub struct Hy4CacheRank<'a> {
     pub dsa_kv: Allocation<'a>,
     /// `[full_index_layers, pages, 8448]` (`64 * 128` E4M3 keys + `64 * 4` F32 scales)
     pub dsa_index: Allocation<'a>,
+    /// Mark-less host-tier stand-in tail scratch (1 byte copied on store/restore and never read
+    /// by compute; `HostCache::parts_fit` requires a non-empty `tail`, #1793).
+    pub host_tail: Allocation<'a>,
     /// A BMS launch's open-page staging and its marks.
     pub bms: Option<BmsState<'a>>,
 }
@@ -135,6 +138,7 @@ impl<'a> Hy4CacheRank<'a> {
                 Allocation::new(device, dsa_index_bytes, Tag::kv("hy4/dsa-index"))?,
             )
         };
+        let host_tail = Allocation::new(device, HOST_TAIL_BYTES, Tag::prefix("hy4/prefix-tail"))?;
         ensure!(bms.is_some() == kv_format.is_bms(), "Hy4 BMS staging must come with BMS pages ({kv_format})");
         let bms = bms.map(|(staging, mark_slots)| -> Result<BmsState<'a>> {
             ensure!(staging.slots >= sequences && staging.layers == kv_layers, "Hy4 BMS staging {staging:?} does not \
@@ -171,6 +175,7 @@ impl<'a> Hy4CacheRank<'a> {
             sequences,
             dsa_kv,
             dsa_index,
+            host_tail,
             bms,
         };
         owner.zero_all()?;
@@ -187,6 +192,11 @@ impl<'a> Hy4CacheRank<'a> {
                 self.device.library.cuda_zero_bytes_async(
                     self.dsa_index.buffer,
                     self.dsa_index.buffer.bytes,
+                    stream,
+                )?;
+                self.device.library.cuda_zero_bytes_async(
+                    self.host_tail.buffer,
+                    self.host_tail.buffer.bytes,
                     stream,
                 )?;
                 if let Some(bms) = &self.bms {
@@ -338,6 +348,8 @@ impl<'a> Hy4CacheRank<'a> {
             .inventory(inventory, &format!("hy4.cache.{gpu}.dsa_kv"))?;
         self.dsa_index
             .inventory(inventory, &format!("hy4.cache.{gpu}.dsa_index"))?;
+        self.host_tail
+            .inventory(inventory, &format!("hy4.cache.{gpu}.host_tail"))?;
         if let Some(bms) = &self.bms {
             bms.buffer.inventory(inventory, &BmsOwners::staging_id("hy4", usize::from(gpu)))?;
             if let Some(marks) = &bms.marks {
@@ -491,12 +503,22 @@ impl Hy4RankStateSnapshot {
 
 impl SnapshotOwner for Hy4CacheRank<'_> {
     fn snapshot_buffers(&self) -> Result<Vec<CuteafdDeviceBuffer>> {
-        let mut out = vec![self.dsa_kv.buffer, self.dsa_index.buffer];
+        let mut out = vec![self.dsa_kv.buffer, self.dsa_index.buffer, self.host_tail.buffer];
         // A BMS launch's marks carry the staged open pages; the host tier copies them (#421).
         if let Some(marks) = self.bms.as_ref().and_then(|bms| bms.marks.as_ref()) {
             out.push(marks.buffer);
         }
         Ok(out)
+    }
+}
+
+/// Exportable DSA KV + index buffers only (exported via GPUDirect RDMA dma-buf under
+/// `KV_TIER=spark|spark-ddr5`, excluding non-dmabuf `host_tail` and BMS marks).
+struct Hy4KvSnapshotOwner<'a>(Rc<Hy4CacheRank<'a>>);
+
+impl SnapshotOwner for Hy4KvSnapshotOwner<'_> {
+    fn snapshot_buffers(&self) -> Result<Vec<CuteafdDeviceBuffer>> {
+        Ok(vec![self.0.dsa_kv.buffer, self.0.dsa_index.buffer])
     }
 }
 
@@ -576,6 +598,14 @@ impl<'a> Hy4Prefix<'a> {
         self.ranks
             .iter()
             .map(|r| r.clone() as Rc<dyn SnapshotOwner>)
+            .collect()
+    }
+
+    /// Exportable DSA KV + index buffers only (passed to Spark `RemoteArenaCopyEngine`).
+    pub fn kv_snapshot_owners(&self) -> Vec<Rc<dyn SnapshotOwner + 'a>> {
+        self.ranks
+            .iter()
+            .map(|r| Rc::new(Hy4KvSnapshotOwner(r.clone())) as Rc<dyn SnapshotOwner>)
             .collect()
     }
 
@@ -835,6 +865,13 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     ) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
         self.ranks.iter().filter_map(|rank| rank.bms_mark(slot.0 as usize).ok())
             .map(|(mark, _)| crate::shared::prefix::cuda_copy::range(mark)).collect()
+    }
+
+    fn host_tail(&self) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
+        vec![cuteafd_hostcache::copy::DeviceRange {
+            addr: self.ranks[0].host_tail.buffer.ptr as u64,
+            bytes: 1,
+        }]
     }
 }
 
@@ -1144,9 +1181,16 @@ mod tests {
         let (live, _) = crate::families::hy4_common::bms::BmsCache::bms_staging(&*rank).unwrap();
         let slot0: Vec<u8> = (0..segment).map(|i| (i % 253 + 1) as u8).collect();
         library.copy_h2d(slice_buf(live, 0, segment)?, &slot0)?;
+        library.copy_h2d(rank.host_tail.buffer, &vec![0x7c; rank.host_tail.buffer.bytes])?;
         assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &p0, After::from_logits(&[1.0, 0.0], true))?);
         rank.drain()?;
         cache.tick();
+        let host_metrics = cache.stats().host.expect("host stats");
+        assert_eq!(cache.stats().host_store_skips, 0);
+        assert_eq!(host_metrics.stores_issued, 1);
+        assert_eq!(host_metrics.stores_completed, 1);
+        assert_eq!(host_metrics.stores_skipped, 0);
+        assert!(host_metrics.bytes_used > 0);
         cache.release(&family, &p0.units)?;
         // Only the host copy survives: drop the device snapshot and zero every device byte.
         cache.clear(&family)?;
@@ -1155,6 +1199,7 @@ mod tests {
             library.cuda_zero_bytes(buffer, buffer.bytes)?;
         }
         library.cuda_zero_bytes(live, live.bytes)?;
+        library.copy_h2d(rank.host_tail.buffer, &vec![0x9e; rank.host_tail.buffer.bytes])?;
 
         let mut extended = tokens.clone();
         extended.push(999);
@@ -1168,6 +1213,8 @@ mod tests {
             library.copy_d2h_quiescent(&mut out, buffer)?;
             Ok(out)
         };
+        // BMS mode stores/restores via mark_segments, never overwriting host_tail.
+        assert!(read(rank.host_tail.buffer)?.iter().all(|&b| b == 0x9e));
         // The sealed first page comes back whole, and slot 1's staging holds slot 0's 11 open rows.
         for layer in 0..cfg.layers {
             assert_eq!(read(rank.dsa_kv_page(layer, p1.units[0] as usize)?)?, pages[layer * p0.units.len()], "layer {layer}");
@@ -1358,6 +1405,195 @@ mod tests {
         rank0.drain()?;
         drop(rank0);
         assert!(gone.upgrade().is_none());
+        Ok(())
+    }
+
+    /// Regression for `#1793`: non-BMS Hy4 (`mark_bytes == 0`) must provide a registered 1-byte
+    /// `host_tail()` so `HostCache::parts_fit()` accepts stores instead of skipping 100% as
+    /// `SkipReason::Malformed`. Exercises 1-GPU uniform, 2-GPU Heads, and 2-GPU ContextSplit
+    /// (parity) round-trips through the real `PrefixCache` + `HostCache` + `CudaCopyEngine`.
+    #[test]
+    fn hy4_non_bms_host_prefix_cache_stores_and_restores_byte_identically() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for gpu in 0..2 {
+            fixture.configure_memory(&library, gpu, 2 << 30)?;
+        }
+        let cfg = tests_cfg()?;
+        let scale_plane_bytes = INDEX_PAGE_BYTES - INDEX_KEYS_PLANE_BYTES;
+
+        for (label, gpus, parity, len) in [
+            ("1gpu-fp8-uniform", 1usize, false, 75usize),
+            ("2gpu-fp8-heads", 2usize, false, 75usize),
+            ("2gpu-fp8-context-parity-odd", 2usize, true, 67usize),
+            ("2gpu-fp8-context-parity-even", 2usize, true, 131usize),
+        ] {
+            let mut ranks = Vec::with_capacity(gpus);
+            for gpu in 0..gpus {
+                let device = Device { library: &library, id: gpu as i32 };
+                let reader = Rc::new(Stream::new(device)?);
+                ranks.push(Rc::new(Hy4CacheRank::new(
+                    vec![reader],
+                    &cfg,
+                    MlaKvLayout::Fp8,
+                    8,
+                    2,
+                    None,
+                )?));
+            }
+            let family = Hy4Prefix::new(ranks.clone(), parity)?;
+            let layout = family.layout();
+            assert_eq!(layout.mark_bytes, 0, "{label}: non-BMS Hy4 must have mark_bytes == 0");
+
+            let tail = family.host_tail();
+            assert_eq!(tail.len(), 1, "{label}: non-BMS host_tail must expose 1 range");
+            assert_eq!(tail[0].bytes, 1, "{label}: non-BMS host_tail must be 1 byte");
+            assert_eq!(tail[0].addr, ranks[0].host_tail.buffer.ptr as u64, "{label}");
+
+            let kv_bufs: usize = family
+                .kv_snapshot_owners()
+                .iter()
+                .map(|o| o.snapshot_buffers().unwrap().len())
+                .sum();
+            let all_bufs: usize = family
+                .snapshot_owners()
+                .iter()
+                .map(|o| o.snapshot_buffers().unwrap().len())
+                .sum();
+            assert_eq!(kv_bufs, 2 * gpus, "{label}: kv_snapshot_owners must carry dsa_kv + dsa_index only");
+            assert_eq!(all_bufs, 3 * gpus, "{label}: snapshot_owners must also include host_tail");
+
+            let copy = CudaCopyEngine::registered_retained(&library, vec![], family.snapshot_owners())?;
+            let chunk = (layout.page_bytes.max(1) as u64).next_multiple_of(4096);
+            let host = cuteafd_hostcache::config::Config {
+                bytes: 16 * chunk,
+                chunk_bytes: chunk,
+                min_tokens: 1,
+                max_tokens: 512,
+                copy_budget_ns: 0,
+                restore_budget_ns: 0,
+                ..Default::default()
+            };
+            let mut cache = PrefixCache::new(
+                layout,
+                PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 1 },
+                Some((host, copy)),
+            )?;
+
+            let tokens: Vec<u32> = (100..100 + len as u32).collect();
+            let mut src = cache
+                .admit(&family, &tokens, len + 64, false, |units| Hy4Placement::new(units, 0))?
+                .placement;
+            src.len = len;
+            for (lp, &raw_id) in src.units.iter().enumerate() {
+                let target_ranks: Vec<(usize, usize)> = if parity {
+                    vec![((raw_id as usize) & 1, (raw_id as usize) >> 1)]
+                } else {
+                    (0..gpus).map(|r| (r, raw_id as usize)).collect()
+                };
+                for (r_idx, phys) in target_ranks {
+                    let rank = &ranks[r_idx];
+                    rank.device.run(|| {
+                        for layer in 0..cfg.layers {
+                            let kv = rank.dsa_kv_page(layer, phys)?;
+                            let data: Vec<u8> = (0..kv.bytes)
+                                .map(|i| ((r_idx * 41 + layer * 19 + lp * 11 + i) % 251 + 1) as u8)
+                                .collect();
+                            library.copy_h2d(kv, &data)?;
+                        }
+                        for full_idx in 0..rank.full_index_layers {
+                            let idx = rank.dsa_index_page(full_idx, phys)?;
+                            let k_data: Vec<u8> = (0..INDEX_KEYS_PLANE_BYTES)
+                                .map(|i| ((r_idx * 53 + full_idx * 23 + lp * 7 + i) % 251 + 1) as u8)
+                                .collect();
+                            let s_data: Vec<u8> = (0..scale_plane_bytes)
+                                .map(|i| ((r_idx * 67 + full_idx * 29 + lp * 13 + i) % 251 + 1) as u8)
+                                .collect();
+                            library.copy_h2d(slice_buf(idx, 0, INDEX_KEYS_PLANE_BYTES)?, &k_data)?;
+                            library.copy_h2d(slice_buf(idx, INDEX_KEYS_PLANE_BYTES, scale_plane_bytes)?, &s_data)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            let expected: Vec<_> = ranks
+                .iter()
+                .enumerate()
+                .map(|(r_idx, r)| r.dump_state(&src, parity.then_some(r_idx)))
+                .collect::<Result<_>>()?;
+
+            // Seed host_tail with a recognizable pattern before capture.
+            ranks[0].device.run(|| {
+                library.copy_h2d(ranks[0].host_tail.buffer, &vec![0x5a; HOST_TAIL_BYTES])
+            })?;
+
+            assert!(
+                cache.capture(&family, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?,
+                "{label}: capture must succeed"
+            );
+            for r in &ranks {
+                r.drain()?;
+            }
+            cache.tick();
+            let stats = cache.stats();
+            let host_stats = stats.host.expect("host stats present");
+            assert_eq!(stats.host_store_skips, 0, "{label}: host_store_skips must be 0");
+            assert_eq!(host_stats.stores_issued, 1, "{label}: stores_issued must be 1");
+            assert_eq!(host_stats.stores_completed, 1, "{label}: stores_completed must be 1");
+            assert_eq!(host_stats.stores_skipped, 0, "{label}: stores_skipped must be 0");
+            assert!(host_stats.bytes_used > 0, "{label}: host cache bytes_used must be > 0");
+
+            // Drop all device snapshots and wipe every registered device buffer so ONLY host survives.
+            cache.release(&family, &src.units)?;
+            cache.clear(&family)?;
+            assert_eq!(cache.pool().free(), layout.pages, "{label}");
+            for r in &ranks {
+                r.device.run(|| {
+                    for buf in SnapshotOwner::snapshot_buffers(&**r)? {
+                        library.cuda_zero_bytes(buf, buf.bytes)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            ranks[0].device.run(|| {
+                library.copy_h2d(ranks[0].host_tail.buffer, &vec![0xb3; HOST_TAIL_BYTES])
+            })?;
+
+            let mut extended = tokens.clone();
+            extended.push(999);
+            let restored = cache.admit(&family, &extended, len + 64, false, |units| Hy4Placement::new(units, 1))?;
+            assert_eq!(restored.resume, len, "{label}");
+            assert!(restored.source.as_ref().is_some_and(|s| s.host), "{label}: must promote from host");
+            assert_eq!(cache.stats().host_hits, 1, "{label}");
+            assert_eq!(cache.stats().host_promotions, 1, "{label}");
+
+            let p1 = restored.placement;
+            for r in &ranks {
+                r.drain()?;
+            }
+            for (r_idx, (r, exp)) in ranks.iter().zip(&expected).enumerate() {
+                let actual = r.dump_state(&p1, parity.then_some(r_idx))?;
+                assert!(
+                    exp.diff(&actual).is_empty(),
+                    "{label} rank {r_idx}: host-restored state differs: {:?}",
+                    exp.diff(&actual)
+                );
+            }
+            // Host restore only overwrites byte 0 of host_tail, leaving bytes 1.. untouched.
+            let mut tail_bytes = vec![0u8; HOST_TAIL_BYTES];
+            ranks[0].device.run(|| {
+                library.copy_d2h_quiescent(&mut tail_bytes, ranks[0].host_tail.buffer)
+            })?;
+            assert_eq!(tail_bytes[0], 0x5a, "{label}: host_tail byte 0 round-trips");
+            assert!(
+                tail_bytes[1..].iter().all(|&b| b == 0xb3),
+                "{label}: host_tail bytes 1.. must remain untouched"
+            );
+
+            cache.release(&family, &p1.units)?;
+            cache.clear(&family)?;
+        }
         Ok(())
     }
 }

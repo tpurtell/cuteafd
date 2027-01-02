@@ -2065,8 +2065,8 @@ mod tests {
                     ranks.push(rank);
                 }
 
-                // Feed REAL `Hy4CacheRank::inventory()` receipts for `dsa_kv`/`dsa_index` directly
-                // into `reconcile_runtime_inventory` (zero curve-synthesized KV receipts!).
+                // Feed REAL `Hy4CacheRank::inventory()` receipts for `dsa_kv`/`dsa_index`/`host_tail`
+                // directly into `reconcile_runtime_inventory` (zero curve-synthesized KV receipts!).
                 let mut dw = Vec::new();
                 let mut dr = Vec::new();
                 for gpu in 0..gpus {
@@ -2083,6 +2083,10 @@ mod tests {
                                 * ranks[gpu].layout.index_page_bytes
                                 + DMABUF_AFFINE_OVERALLOC_BYTES) as u64,
                         ),
+                        (
+                            "host_tail",
+                            cuteafd_loader_hy4::families::hy4::execution::HOST_TAIL_BYTES as u64,
+                        ),
                     ] {
                         let owner_id = format!("hy4.cache.{gpu}.{suffix}");
                         let receipt_id = format!("retained.{owner_id}");
@@ -2094,7 +2098,7 @@ mod tests {
                             .clone();
                         assert_eq!(
                             receipt.allocation.bytes, expected_raw,
-                            "gpus={gpus} placement={placement:?} {owner_id}: real inventory bytes must equal exact dmabuf raw bytes"
+                            "gpus={gpus} placement={placement:?} {owner_id}: real inventory bytes must equal exact admitted bytes"
                         );
                         dr.push(receipt);
                     }
@@ -2111,6 +2115,7 @@ mod tests {
                     } else if super::retained_owner(&alloc.id)
                         && !alloc.id.ends_with(".dsa_kv")
                         && !alloc.id.ends_with(".dsa_index")
+                        && !alloc.id.ends_with(".host_tail")
                         && alloc.lifetime.contains(
                             cuteafd_loader_placement::placement::planner::Phase::Ready,
                             dmabuf_contract.phase_order,
@@ -2147,6 +2152,24 @@ mod tests {
                 // Build live `Hy4Prefix` + `PrefixFamilyPageMapper` and assert exact 1:1 parity
                 // with `Hy4Inputs::spark_kv_components()`!
                 let prefix = Hy4Prefix::new(ranks, parity)?;
+                // Spark dma-buf exportable owners exclude non-dmabuf `host_tail` (2 buffers/rank),
+                // whereas local `CudaCopyEngine` owners include `host_tail` (3 buffers/rank, #1793).
+                let kv_bufs: Vec<_> = prefix
+                    .kv_snapshot_owners()
+                    .iter()
+                    .flat_map(|o| o.snapshot_buffers().unwrap())
+                    .collect();
+                assert_eq!(kv_bufs.len(), 2 * gpus, "gpus={gpus} placement={placement:?}");
+                for buf in &kv_bufs {
+                    assert_eq!(buf.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                    assert_eq!(buf.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
+                }
+                let all_bufs: usize = prefix
+                    .snapshot_owners()
+                    .iter()
+                    .map(|o| o.snapshot_buffers().unwrap().len())
+                    .sum();
+                assert_eq!(all_bufs, 3 * gpus, "gpus={gpus} placement={placement:?}");
                 assert_eq!(prefix.layout().page_bytes, bytes_per_unit * if parity { 1 } else { gpus });
                 validate_family_kv_tier_spec(&prefix.kv_tier_spec(), prefix.layout())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;

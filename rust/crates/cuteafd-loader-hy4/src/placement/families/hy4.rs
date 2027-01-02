@@ -20,7 +20,7 @@ use cuteafd_loader_placement::placement::{
     ExpertRange, FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolLimits,
     ResidentWeights, TerminalHome, Tp2Range,
 };
-use crate::{families::hy4::execution::hy4_context_buffers, families::hy4::execution::hy4_peer_slot_sizes, families::hy4::execution::wave_metadata_layout_for_rank, families::hy4::execution::CacheLayout, families::hy4::execution::ContextStagingLayout, families::hy4::execution::IndexTopkScratch, families::hy4::execution::SharedScratchLayout, families::hy4::execution::WaveScratchLayout};
+use crate::{families::hy4::execution::hy4_context_buffers, families::hy4::execution::hy4_peer_slot_sizes, families::hy4::execution::wave_metadata_layout_for_rank, families::hy4::execution::CacheLayout, families::hy4::execution::ContextStagingLayout, families::hy4::execution::IndexTopkScratch, families::hy4::execution::SharedScratchLayout, families::hy4::execution::WaveScratchLayout, families::hy4::execution::HOST_TAIL_BYTES};
 use crate::families::hy4::weight_layout::CoordinatorWeights;
 use crate::families::hy4::Hy4Config;
 use cuteafd_core::MlaKvLayout;
@@ -863,6 +863,15 @@ impl Hy4Inputs {
                     SM120_ALLOCATION_GRANULARITY_BYTES,
                 ),
                 false,
+                maximum,
+            ));
+            out.extend(buffer(
+                format!("hy4.cache.{gpu}.host_tail"),
+                location,
+                HOST_TAIL_BYTES as u64,
+                Lifetime::TARGET,
+                Category::Prefix,
+                "Hy4 mark-less host prefix tail scratch",
                 maximum,
             ));
         }

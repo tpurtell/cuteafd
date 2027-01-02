@@ -23,6 +23,9 @@ use cuteafd_core::MlaKvLayout;
 /// (matching `glm_index_topk` `index_page_bytes = 64 * 132 = 8448`).
 pub const INDEX_RECORD_BYTES: usize = 132;
 pub const INDEX_PAGE_BYTES: usize = PAGE_ROWS * INDEX_RECORD_BYTES;
+/// Dedicated per-rank device scratch backing `Hy4Prefix::host_tail` (1 byte transferred on
+/// mark-less host prefix store/restore and never read by compute, #1793).
+pub const HOST_TAIL_BYTES: usize = 256;
 /// Maximum rows projected through `lm_head` in one tile.
 pub const HEAD_TILE_ROWS: usize = 64;
 
