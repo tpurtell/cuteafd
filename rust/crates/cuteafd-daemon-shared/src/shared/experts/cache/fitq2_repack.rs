@@ -1279,7 +1279,6 @@ impl Fitq2RepackPlan {
     /// Plan a TP1 compact destination. Each Spark TP rank supplies its actual
     /// tiles, scales, signs and two trimmed rotation rows in export order.
     /// Empty shards contribute no bytes but retain their rank in the size vector.
-    /// The driver keeps compact swapping disabled pending mixed prefill and qualification.
     pub fn build_compact(
         layer: &LayerResidentState,
         spark_tp: usize,

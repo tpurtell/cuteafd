@@ -319,7 +319,6 @@ pub fn estimate_pinned(
             vision.as_ref(),
             tile_order,
             swap,
-            crate::families::nemochonk::fitq2::PAGE_COMPACT,
             &rtx_workspace_for,
         )?;
         // Keep the solved coordinator budgets: charge_once has moved any sampled

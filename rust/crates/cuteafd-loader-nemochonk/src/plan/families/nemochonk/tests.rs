@@ -14139,11 +14139,9 @@ fn mixed_spark_pool_counts_remote_slots_with_a_compact_tail() {
     }
 }
 
-/// Expert paging of a ragged package (#1646): only the layers with full-width storage are cached expert by expert, in
-/// slots of the full width. Compact layers stay whole on the Sparks, or on the card with `--rtx-expert-layers`. A plan
-/// without a layer or without room to page keeps the default's placement.
+/// A16 pages full-width layers. INT8 also pages compact layers by width class.
 #[test]
-fn ragged_packages_page_only_their_full_width_layers() {
+fn ragged_packages_page_by_width_class() {
     use crate::families::nemochonk::fitq2::{
         startup_fill_specs, verify_fitq2_program_bank_with_partial, Fitq2Catalog, Fitq2ProgramBankRequest,
     };
@@ -14181,7 +14179,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
     let even_specs = startup_fill_specs(&cfg, &even, &none, 1, 0).unwrap();
     assert_eq!(specs.iter().map(|spec| spec.layer_id).collect::<Vec<_>>(), full);
     assert_eq!(specs, even_specs[15..]);
-    // Shared TP1 staging prices compact slots. Family admission still limits paging to the measured full-width path.
+    // TP1 staging prices compact slots separately from the A16 helper above.
     let inputs = compact.iter().map(|&id| (id, format!("layers.{id}"), 1, false)).collect::<Vec<_>>();
     assert!(fitq2_startup_layer_specs(&view, &inputs, 2, 0).is_err());
     let prices = fitq2_startup_layer_specs(&view, &inputs, 1, 0).unwrap();
@@ -14242,7 +14240,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         let warning = |sparks| crate::families::nemochonk::fitq2::expert_swap_unqualified_warning(
             &cfg, boundary, 1, sparks, false, true,
         );
-        assert!(warning(2).is_none());
+        assert!(warning(2).is_some());
         assert!(warning(4).is_some_and(|w| w.cell.ends_with("/compact-layers")));
 
         // The compact layers stay on the Sparks.
@@ -14253,7 +14251,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         assert!(text.contains("pinned_layers=0, partial_layers=21,"), "{text}");
         assert_eq!(paged.memory_layout.as_ref().unwrap().pool_tokens, pool, "{label}: the KV pool comes first");
         assert!(number(&text, "cached_experts=") > 21 * 64, "{text}");
-        assert!(paged.unqualified_work_warnings.iter().all(|w| w.area != "expert_swap_boundary"), "{label}: measured with 2 Sparks");
+        assert!(paged.unqualified_work_warnings.iter().any(|w| w.area == "expert_swap_boundary"), "{label}: compact paging is unqualified");
 
         // Asked for by number, they are whole on the card, which then needs the prefill rows and both program packages.
         let label = format!("{boundary}, 15 layers on the card");
@@ -14628,10 +14626,13 @@ fn ragged_packages_page_only_their_full_width_layers() {
         assert_eq!(layers(false), compact[..whole as usize].iter().map(|&id| (id, true)).collect::<Vec<_>>(), "{label}");
     }
 
-    // Exercise #1647 through the same solver without enabling compact swaps in a launch.
+    // Routed INT8 admits compact layers through the public solver, with no policy override.
     let check_compact = |catalog: &Fitq2Catalog, view: &CheckpointView, inv: &recipe::Inventory, whole: usize, boundary| {
         let (mut settings, budgets) = swap_admission_inputs();
         settings.onboard = p::Pin::Exact(whole as u64);
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+        settings.fitq_prefill = fitq_prefill::Request::Int8;
+        settings.fitq_decode.routed = fitq_decode::Policy::Int8;
         let swap = recipe::ExpertSwapOptions {
             boundary,
             prefill_on_card: ExpertPrefillOnCard::All,
@@ -14640,13 +14641,13 @@ fn ragged_packages_page_only_their_full_width_layers() {
             saved_use: None,
         };
         let modes = crate::families::nemochonk::fitq2::cache_program_modes(&cfg, catalog, whole, true, true);
-        let admitted = recipe::admit_with_encoder(
-            &cfg, catalog, view, inv, settings, budgets, None, ExpertTileOrder::InputMajor, &swap, true,
+        let admitted = recipe::admit_with_boundary(
+            &cfg, catalog, view, inv, settings, budgets, ExpertTileOrder::InputMajor, &swap,
             |rows, compact| {
                 assert!(compact);
                 workspace::rtx_exl3_workspace_parts_for_backend_packages(
                     &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64, &inv.routed_backend,
-                    cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(), modes.len())
+                    fitq_decode::RoutedPrograms { prefill: fitq_prefill::Policy::Int8, decode: fitq_decode::Policy::Int8, c6_decode: false }, modes.len())
             },
         ).unwrap();
         let cache = admitted.partial_expert_cache.as_ref().unwrap();
@@ -14692,7 +14693,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
     check_compact(&catalog, &view, &inv, 0, ExpertSwapBoundary::On);
     check_compact(&catalog, &view, &inv, 3, ExpertSwapBoundary::Static);
 
-    // Every layer compact: the launch policy still leaves these whole.
+    // With every layer compact, A16 keeps whole-layer placement.
     let (all_dir, _) = write(&|sub, e, full| if sub.is_some() { 13 + (e * 11) % (full - 20) } else { full });
     let all = CheckpointView::select(all_dir.path(), CoreView::Original).unwrap();
     assert!(startup_fill_specs(&cfg, &all, &none, 1, 0).unwrap().is_empty());
@@ -14726,6 +14727,13 @@ fn ragged_packages_page_only_their_full_width_layers() {
         fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
         fitq_decode: Default::default(),
     };
+    use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Policy, Request};
+    add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &cfg, &catalog);
+    let mut int8 = request(0);
+    int8.fitq_decode.routed = Policy::Int8;
+    int8.fitq_prefill = Request::of(Mode::Exact, Mode::Int8);
+    let verify_compact = || verify_fitq2_program_bank_with_partial(&cfg, &catalog, &int8, Some(64));
+    verify_compact().unwrap();
     let verify = |partial| verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(15), partial);
     verify(Some(64)).unwrap();
     let entries = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
@@ -14737,6 +14745,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
     let moved = |export: &std::path::PathBuf| export.with_extension("moved");
     ragged.iter().for_each(|export| std::fs::rename(export, moved(export)).unwrap());
     verify_fitq2_program_bank_with_partial(&cfg, &catalog, &request(0), Some(64)).unwrap();
+    assert!(verify_compact().is_err(), "zero pinned layers still need INT8 ragged programs");
     assert!(verify(Some(64)).is_err(), "compact layers without ragged programs");
     ragged.iter().for_each(|export| std::fs::rename(moved(export), export).unwrap());
     uniform.iter().for_each(|export| std::fs::remove_dir_all(export).unwrap());

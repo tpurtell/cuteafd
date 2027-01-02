@@ -2283,7 +2283,7 @@ impl<'a> RoutedExperts<'a> {
                     rank: u8::try_from(rank)?,
                 }
             };
-            // Whole compact layers of a ragged package run the ragged programs, all others the uniform ones (#1646).
+            // Whole and partial compact layers both use the ragged programs.
             let sublayers: Vec<usize> = card_layers.iter().map(|&(sublayer, _)| sublayer).collect();
             let entries = catalog.trunk_expert_packages(cfg, package, &sublayers);
             let weights = Exl3Tp2Weights::load_fitq2_packages(
@@ -4457,22 +4457,19 @@ mod tests {
             Ok(loaded.context("one card")?.iter().map(|module| module.directory().to_path_buf()).collect())
         };
         use OnboardSetting::{All, Auto, Layers};
-        for boundary in ["static", "on"] {
-            assert_eq!(start(boundary, 2, Layers(0))?, uniform, "{boundary}");
-        }
-        // Everywhere else the card may get a compact layer, so the start asks for its programs at once.
-        let may_hold = [("static", 2, Auto), ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
+        // Even with zero whole layers, both families of programs are needed.
+        let may_hold = [("static", 2, Layers(0)), ("on", 2, Layers(0)), ("static", 2, Auto),
+            ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
         for (boundary, sparks, onboard) in may_hold {
             let error = start(boundary, sparks, onboard).expect_err("a start without ragged programs");
             assert!(format!("{error:#}").contains("-ragged"), "{boundary} {sparks} {onboard:?}: {error:#}");
         }
         let compact_only = catalog.trunk_expert_packages(&cfg, &root, &[compact]);
-        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1, "nothing to page: the entry stays");
+        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1);
 
         write_ragged_siblings(&root, geometry, programs, ROWS)?;
         let ragged: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, true))).collect();
         modules.extend(install_cpu_slot_modules(&ragged, geometry, 1, catalog.routed.class, 4)?);
-        assert_eq!(start("static", 2, Layers(0))?, uniform);
         for (boundary, sparks, onboard) in may_hold {
             assert_eq!(start(boundary, sparks, onboard)?, [&uniform[..], &ragged[..]].concat(), "{boundary} {sparks} {onboard:?}");
         }

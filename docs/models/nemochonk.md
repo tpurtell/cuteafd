@@ -184,11 +184,13 @@ ecology in six languages. No row is recorded user traffic, and the gain of `on` 
 Nano (no FITQ 2.0 package was at hand), other Spark counts and 16-bit expert programs have not been measured with paging.
 Launches with Nano or another Spark count warn.
 
-The 3.4-bit package stores 15 of its 36 expert layers compactly, because so many neurons were removed there. `static` and
-`on` page the other 21 layers. The compact ones stay whole on the Sparks. As they are the first 15 layers,
-`RTX_EXPERT_LAYERS=15` puts them whole on the card instead; the KV pool then needs a fixed `POOL_TOKENS`, or it takes the
-rest of the card. That leaves room for few cached experts and was slower with `on` in every row, so keep the default. For a
-single request the difference is within the spread of two runs.
+The 3.4-bit package stores 15 of its 36 expert layers compactly. With one RTX and INT8 routed decode and prefill,
+`static` and `on` can cache individual experts from all 36 layers. Compact slots group experts by width and projection
+codes. Each Spark keeps its complete share. Selecting 16-bit routed decode or prefill keeps compact layers whole.
+Compact paging carries an `[UNQUALIFIED_WORK]` warning. Its throughput has not been measured.
+
+The table below predates compact paging. Only the 21 full-width layers were paged. The first 15 stayed on the Sparks
+unless `RTX_EXPERT_LAYERS=15` pinned them on the card with a fixed `POOL_TOKENS`.
 
 Measured on 30 December 2026 (#1646) with the 3.4-bit package without zeros (`a659b4786b26`) on one RTX PRO 6000 and 2 Sparks,
 in the same setup as above, on commit `0ce676f17906`, which has the swap rules of #1648. Tokens per second; `off` and `on` are
@@ -216,8 +218,7 @@ means of two runs in opposite order, the others one run:
 - `off` and `on` each found 24 of 24 codes in six documents of about 15,000 tokens and had 20 of 20 arithmetic questions right.
 - In two of the `on` runs the server gave up 8 and 9 expert pulls because a transfer took longer than 20 ms. No request failed.
 
-Not measured with this package: prefill of a long prompt and 4 Sparks. Launches with
-another number of Sparks than 2 warn.
+These measurements cover two Sparks and exclude long-prompt prefill.
 
 ## Images
 

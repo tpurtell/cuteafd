@@ -800,8 +800,7 @@ mod tests {
                 let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, sparks, mtp, false);
                 assert!(warning.is_none(), "measured Flash cell: {warning:?}");
                 let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 1, sparks, mtp, true);
-                assert_eq!(warning.is_none(), sparks == 2, "compact layers are measured with 2 Sparks: {warning:?}");
-                assert!(warning.is_none_or(|w| w.cell.ends_with("/compact-layers")));
+                assert!(warning.is_some_and(|w| w.cell.ends_with("/compact-layers")));
                 let warning = fitq2::expert_swap_unqualified_warning(&slot_cfg, mode, 2, sparks, mtp, false)
                     .expect("no 2 RTX cell has been measured");
                 assert!(format!("{warning:?}").contains(&format!("/2xRTX+{sparks}xSpark")), "{warning:?}");
