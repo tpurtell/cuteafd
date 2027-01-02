@@ -1994,6 +1994,15 @@ with an absolute path on the coordinator and all Sparks. Paths must omit
 directory owned by and writable by the local launch user. It survives
 `--restart` and image changes. This mount alone does not enable compilation.
 
+For internal coordinator preflight, `cuteafd plan --layout --expert-aot-bundle FILE`
+takes a JSON object with `schema` equal to `1` and a nonempty `packages` array.
+Each entry names a `family` (`exl3` or `fp8`), embeds its exporter’s Stage A
+`metadata` object, and lists matching build `options` as strings without role,
+output or toolchain arguments. The planner resolves the selected packages in
+`CUTEAFD_KERNEL_CACHE_DIR` before admission and holds their pins until it exits.
+Set `CUTEAFD_AOT_OFFLINE=1` to require cache hits. This requires the installed
+coordinator compiler kit and leaves serving defaults unchanged.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults

@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -731,3 +732,92 @@ def test_installed_fp8_multiple_receipts():
         for layout, group in groups.items():
             assert Path(subprocess.check_output(commands[layout], text=True,
                         env=dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")).strip()) == group
+
+
+@pytest.mark.dev
+@pytest.mark.skipif(not os.getenv("CUTEAFD_TEST_AOT_PLANNER"),
+                    reason="requires installed coordinator, V4.1 MUL1 checkpoint and placement publication")
+def test_installed_expert_plan():
+    """Plan the same real V4.1 checkpoint on published inputs and a private linked slice."""
+    image = Path("/opt/cuteafd")
+    planner = os.environ["CUTEAFD_TEST_AOT_PLANNER"]
+    command = [planner, "plan", "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
+               "--layout", "--json", "--require-ready", "--rtx", "2", "--spark-ranks", "0", "--speculator", "off",
+               "--prefill-rows", "256", "--exl3-prefill", "exact", "--exl3-decode", "exact",
+               "--workspace-manifest", os.environ["CUTEAFD_TEST_AOT_PROGRAMS"]]
+    with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
+        root = Path(tmp)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        env = dict(os.environ, CUTEAFD_KERNEL_CACHE_DIR=tmp, TMPDIR=str(scratch), CUTEAFD_AOT_OFFLINE="0",
+                   PYTHON=sys.executable, CUTEAFD_EXPORT_JOBS="1")
+        # The isolated TMPDIR no longer includes HOME. Keep Triton's default
+        # cache visible to the worker's input recorder as a tool-owned cache.
+        env.setdefault("TRITON_CACHE_DIR", str(Path.home() / ".triton/cache"))
+        offline = dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")
+        def plan(mode):
+            report = json.loads(subprocess.check_output(command, env=mode))
+            # Container MemAvailable changes across launches. Verify each dependent
+            # value against its live sample before comparing every placement decision.
+            host = report["host_ledger"]
+            available = host.pop("available_bytes")
+            # V4.1 admission::host_ledger_from_solved uses the solved host phase peak.
+            peak = host["host_budget_bytes"] + host["resident_bytes"]
+            assert host["shortfall_bytes"] == 0
+            assert host.pop("headroom_bytes") == available - peak
+            placement = report["host_cache_placement"]
+            reason = placement["reason"]
+            match = re.search(r"[(](\d+) B headroom after (\d+) B fixed owners[)]", reason)
+            assert match and int(match[1]) + int(match[2]) == available, reason
+            print("host fit", available, reason)
+            placement["reason"] = reason.replace(match[1] + " B headroom", "<live> B headroom")
+            ledger = report["phase_ledger"]
+            budget, = (b for b in ledger["budgets"] if b["id"] == "coordinator host RAM")
+            assert budget["baseline"]["Sampled"].pop("free") == available
+            for phase in ledger["phases"]:
+                if phase["budget"] == budget["id"]:
+                    assert phase.pop("available") == available
+            # Keep the exact deduction for fixed owners in the mapped-table budget.
+            mapped = report["mapped_placement"]
+            allowance = mapped.pop("host_budget_bytes")
+            mapped["deduction_bytes"] = available - allowance
+            layout = report["memory_layout"]
+            layout["notes"] = [note.replace(reason, placement["reason"]).replace(
+                f"against {allowance} available bytes", "against <live> available bytes")
+                for note in layout["notes"]]
+            return report
+
+        reference = plan(env)
+        packages = []
+        for family, script, output, options in [
+            ("exl3", "package_exl3_aot.py", "exl3.metadata.json",
+             ["--geometry", "v41", "--profile", "rtx-tp2", "--capacities", "1,16,80,128,256",
+              "--codebook", "mul1", "--bits", "25", "3"]),
+            ("fp8", "package_fp8_moe_aot.py", "metadata.json",
+             ["--geometry", "glm", "--layouts", "tp2", "--capacities", "1"]),
+        ]:
+            subprocess.run([sys.executable, image / "python/tools/aot" / script, "build",
+                            "--role", "coordinator", "--metadata-only", "--output", root / family,
+                            *options], check=True, env=env)
+            packages.append(dict(family=family, options=options,
+                                 metadata=json.loads((root / family / output).read_bytes())))
+        bundle = root / "bundle.json"
+        bundle.write_text(json.dumps(dict(schema=1, packages=packages)))
+        command.extend(["--expert-aot-bundle", str(bundle)])
+        missing = subprocess.run(command, env=offline, capture_output=True, text=True)
+        assert missing.returncode and "offline EXL3 package miss" in missing.stderr, missing.stderr
+        for mode in (env, offline):
+            actual = plan(mode)
+            assert actual == reference
+            assert not list(root.glob("plan-*"))
+            assert not list(scratch.glob("plan-*"))
+        pins = list((root / "pins").glob("plan-*.pin"))
+        assert len(pins) == 2
+        for pin in pins:
+            assert len(json.loads(pin.read_bytes())["group_keys"]) == 2
+            with pin.open() as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        packages[1]["options"][-1] = "1,128"
+        bundle.write_text(json.dumps(dict(schema=1, packages=packages)))
+        missing = subprocess.run(command, env=offline, capture_output=True, text=True)
+        assert missing.returncode and "offline FP8 package miss" in missing.stderr, missing.stderr

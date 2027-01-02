@@ -1,4 +1,5 @@
 //! `cuteafd plan`: inspect a checkpoint and report what this build can serve.
+mod expert_aot;
 use anyhow::{Context, Result};
 use cuteafd_loader_plan::{plan::budget_bytes, plan::render, plan::ExpertPlacement, plan::PlanError, plan::PlanOptions};
 #[cfg(test)]
@@ -2311,6 +2312,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     options.vision = glm_flash_vision_view(&args, family, &view);
     let input = input.context("full planner input missing after role-inventory dispatch")?;
+    // Hold every linked group through all planning passes, including early returns.
+    let _expert_workspace = expert_aot::prepare(&args, &mut options)?;
     if args.spark_range {
         let columns = input.spark_ranges(&options)?;
         if args.json { println!("{}", serde_json::to_string_pretty(&columns)?); }
@@ -7525,6 +7528,7 @@ mod tests {
             native_mtp_layers: 3,
             workspace_manifest: None,
             ernie_draft_qualification: None,
+            expert_aot_bundle: None,
         }
     }
 
