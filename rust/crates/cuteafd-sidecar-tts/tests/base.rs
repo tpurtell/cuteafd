@@ -116,3 +116,94 @@ fn base_forbids_unclaimed_bytes_between_tensors() {
         .to_string()
         .contains("gap"));
 }
+
+#[test]
+fn speaker_plan_maps_native_convolutions_in_execution_order() {
+    use cuteafd_sidecar_tts::weights::base::plan_speaker_from_header;
+    let h = header();
+    let base = 8 + HEADER.len() as u64;
+    let path = Path::new(MAIN);
+    let plan = plan_speaker_from_header(CONFIG, path, base, &h).unwrap();
+    assert_eq!(plan.uploads().len(), 76);
+    let mut cursor = 0;
+    for entry in plan.uploads() {
+        let [lo, hi] = h[&entry.tensor_name].data_offsets;
+        assert!(entry.tensor_name.starts_with("speaker_encoder."));
+        assert_eq!(entry.file, path);
+        assert_eq!(entry.file_data_offset, base + lo);
+        assert_eq!(entry.byte_len, hi - lo);
+        assert_eq!(entry.arena_offset, cursor);
+        cursor += (hi - lo).next_multiple_of(256);
+    }
+    assert_eq!(cursor, 17_708_672 + 21 * 128);
+    assert_eq!(plan.weight_bytes(), cursor);
+    let offset = |name: &str| {
+        plan.uploads()
+            .iter()
+            .find(|e| e.tensor_name == name)
+            .unwrap()
+            .arena_offset
+    };
+    assert_eq!(plan.input.weight, 0);
+    assert_eq!(
+        plan.blocks[2].res2net[6].bias,
+        offset("speaker_encoder.blocks.3.res2net_block.blocks.6.conv.bias")
+    );
+    assert_eq!(
+        plan.attention_tdnn.weight,
+        offset("speaker_encoder.asp.tdnn.conv.weight")
+    );
+    assert_eq!(plan.fc.bias, offset("speaker_encoder.fc.bias"));
+    assert!(plan
+        .pack_into(&mut [])
+        .unwrap_err()
+        .to_string()
+        .contains("slice len"));
+    assert!(plan_speaker_from_header(CONFIG, path, u64::MAX, &h).is_err());
+}
+
+#[test]
+fn speaker_rejects_shape_preserving_dilation_change() {
+    let mut config: serde_json::Value = serde_json::from_slice(CONFIG).unwrap();
+    config["speaker_encoder_config"]["enc_dilations"] = serde_json::json!([1, 2, 3, 5, 1]);
+    assert!(validate_base_main(
+        &serde_json::to_vec(&config).unwrap(),
+        Path::new(MAIN),
+        &header()
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("geometry"));
+}
+
+/// BASE_SPEAKER_PREFIX points to bytes 0..=17766927 of the pinned main file.
+/// This covers its entire speaker encoder and requires no Talker payload.
+#[test]
+#[ignore = "requires pinned Base speaker weights"]
+fn pack_real_speaker_prefix() {
+    use cuteafd_sidecar_tts::weights::base::plan_speaker_from_header;
+    use std::{env, fs, path::PathBuf};
+    let path = PathBuf::from(env::var_os("BASE_SPEAKER_PREFIX").unwrap());
+    let source = fs::read(&path).unwrap();
+    let base = 8 + HEADER.len();
+    assert_eq!(&source[..8], &(HEADER.len() as u64).to_le_bytes());
+    assert!(&source[8..base] == HEADER);
+    assert_eq!(source.len(), base + 17_708_672);
+    let h = header();
+    let plan = plan_speaker_from_header(CONFIG, &path, base as u64, &h).unwrap();
+    let mut arena = vec![0; plan.weight_bytes() as usize];
+    plan.pack_into(&mut arena).unwrap();
+    for (name, meta) in h
+        .iter()
+        .filter(|(name, _)| name.starts_with("speaker_encoder."))
+    {
+        let entry = plan
+            .uploads()
+            .iter()
+            .find(|e| &e.tensor_name == name)
+            .unwrap();
+        let [lo, hi] = meta.data_offsets.map(|x| base + x as usize);
+        let start = entry.arena_offset as usize;
+        assert!(arena[start..start + hi - lo] == source[lo..hi], "{name}");
+    }
+}
