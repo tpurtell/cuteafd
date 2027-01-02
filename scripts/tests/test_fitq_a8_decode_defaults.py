@@ -459,7 +459,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
         "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (14, 4), "nemochonk": (90, 8), "glimmer": (20, 0), "glm54": (28, 8), "ling33": (28, 12), "v41_fitq": (24, 0)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (14, 4), "nemochonk": (90, 8), "glimmer": (20, 4), "glm54": (28, 8), "ling33": (28, 12), "v41_fitq": (24, 0)}
     for bits, book in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
         assert [2048, 2048, 1, bits, book] in needs["qwen4moe"]["matrices"]
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
@@ -568,6 +568,14 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
         only, = built
         checks.append(lambda progs: release.check_default_fitq_dense_a8_decode(
             alone[only], {only: needs[only]}, header, progs))
+        if only == "glimmer":
+            exact = [p for p in programs if not p["name"].endswith("_live")]
+            release.check_default_fitq_dense_a8_decode(alone[only], needs, header, exact)
+            for stack in header["a8_decode_stacks"]:
+                with monkeypatch.context() as change:
+                    change.delitem(stack, "planar")
+                    with pytest.raises(ValueError, match="missing Glimmer planar attention output"):
+                        release.check_default_fitq_dense_a8_decode(alone[only], needs, header, exact)
     idx_by_name = _unique_name_index(programs)
     for check in checks:
         check(programs)
@@ -589,10 +597,13 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     dense.add_fitq_a8_decode(work := [], {"row_policies": [dict(row) for row in header["row_policies"]]},
                              families, live_families=("glimmer",))
     live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
-    # Ten matrices and five distinct input widths per code, including the default fq6.
-    assert len(live) == 15 * (2 + len(needs["glimmer"]["codes"]))
-    assert set(live) == {"dense_trellis_k6_" + row[key] + "_live" for row in header["row_policies"]
-                         if row["shape"].startswith("glimmer_") for key in ("a8_decode_input", "a8_decode_program")}
+    # Each code adds ten matrices, five input widths and two stack input/core pairs. Outputs are shared.
+    assert len(live) == 19 * (2 + len(needs["glimmer"]["codes"])) + 2
+    expected = {row[key] for row in header["row_policies"] if row["shape"].startswith("glimmer_")
+                for key in ("a8_decode_input", "a8_decode_program")}
+    expected.update(stack[key] for stack in header["a8_decode_stacks"] if stack.get("planar")
+                    for key in ("input_program", "core_program", "output_program"))
+    assert set(live) == {"dense_trellis_k6_" + name + "_live" for name in expected}
     existing = {p["name"] for p in programs}
     programs += [{"family": "dense_trellis_k6", "name": name} for name in live if name not in existing]
     idx_with_live = _unique_name_index(programs)

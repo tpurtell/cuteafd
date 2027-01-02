@@ -1234,6 +1234,10 @@ KDA_QK_STACKS = (
 # family -> (stack, K, output widths in the engine's row order, whether it takes the routes with arrival counters, which
 # need an input step of its own width; the narrow stack doesn't and shares the input step of its K).
 A8_DECODE_STACKS = {
+    "glimmer": (
+        ("qkv_gate", 6656, (4096, 256, 256, 4096), True),
+        ("qkv_gate_tp2", 6656, (2048, 128, 128, 2048), True),
+    ),
     "qwen4moe": (
         ("shared_gate_up", 2048, (512, 512), False),
         ("qkv_index", 2048, (8192, 512, 512, 640), True),
@@ -1343,6 +1347,11 @@ def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
     return result
 
 
+def _stack_output_layout(family):
+    """Record and compile the same BF16 layout for exact and live stacks."""
+    return {"planar": True} if family == "glimmer" else {}
+
+
 def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
     """Append one launch per stack of `A8_DECODE_STACKS` and FITQ codebook all its matrices have, and list them in the
     manifest's `a8_decode_stacks`.
@@ -1374,9 +1383,10 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
             work.append(("dense_trellis_k6", core, "trellis_linear_fitq_a8_decode_stacked", params,
                          partial(compile_trellis_linear_a8_decode_stacked_aot, **params)))
             stacks.append(dict(stack=stem, input_features=k, output_widths=list(widths), bits=bits, codebook=book,
-                               input_program=step, input_owner=owner, core_program=core, output_program=output))
+                               input_program=step, input_owner=owner, core_program=core, output_program=output,
+                               **_stack_output_layout(family)))
         if books:
-            params = dict(widths=widths, max_rows=rows)
+            params = dict(widths=widths, max_rows=rows, **_stack_output_layout(family))
             work.append(("dense_trellis_k6", output, "trellis_output_stacked", params,
                          partial(compile_trellis_output_stacked_aot, **params)))
     if any(stack["stack"] == "shared_gate_up" for stack in stacks):
@@ -1418,7 +1428,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, live, existing):
         if books:
             if ("dense_trellis_k6", output) not in existing:
                 existing.add(("dense_trellis_k6", output))
-                params = dict(widths=widths, max_rows=rows, live_rows=True)
+                params = dict(widths=widths, max_rows=rows, live_rows=True, **_stack_output_layout(family))
                 work.append(("dense_trellis_k6", output, "trellis_output_stacked", params,
                              partial(compile_trellis_output_stacked_aot, **params)))
             if stem == "shared_gate_up":

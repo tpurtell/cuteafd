@@ -42,6 +42,7 @@ use std::{collections::BTreeSet, path::Path, rc::Rc};
 pub(super) struct FitqProgramFilter {
     cores: BTreeSet<String>,
     decode_inputs: BTreeSet<String>,
+    stack_programs: BTreeSet<String>,
     inputs: BTreeSet<usize>,
     outputs: BTreeSet<(usize, &'static str)>,
     tp2: bool,
@@ -50,7 +51,27 @@ pub(super) struct FitqProgramFilter {
 }
 
 impl FitqProgramFilter {
-    pub(super) fn for_rank(
+    pub(super) fn for_package(
+        dense: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging],
+        tp2: bool,
+        include_a8: bool,
+        include_a8_decode: bool,
+        family: &serde_json::Value,
+    ) -> Result<Self> {
+        let mut filter = Self::for_rank(dense, tp2, include_a8, include_a8_decode);
+        // Mount can bind both the exact stack and its live twins. Charge both
+        // during PreWeight, including the input and output owned by this stack.
+        if include_a8_decode {
+            if let Some(key) = admission::attention_stack(dense) {
+                if let Some(names) = cuteafd_ffi::dense_trellis::A8Stack::declared_names(family, &key)? {
+                    filter.stack_programs.extend(names);
+                }
+            }
+        }
+        Ok(filter)
+    }
+
+    fn for_rank(
         dense: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging],
         tp2: bool,
         include_a8: bool,
@@ -87,6 +108,7 @@ impl FitqProgramFilter {
         Self {
             cores,
             decode_inputs,
+            stack_programs: BTreeSet::new(),
             inputs,
             outputs,
             tp2,
@@ -99,6 +121,9 @@ impl FitqProgramFilter {
     pub(super) fn matches(&self, name: &str) -> bool {
         if self.inputs.is_empty() && self.outputs.is_empty() {
             return false;
+        }
+        if self.stack_programs.contains(name.strip_suffix("_live").unwrap_or(name)) {
+            return true;
         }
         let Some(stem) = name.strip_prefix("dense_trellis_k6_") else {
             return false;
@@ -323,12 +348,13 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             "Glimmer Stage B attention programs loaded"
         );
         if !layouts[rank].dense.is_empty() {
-            let filter = FitqProgramFilter::for_rank(
+            let filter = FitqProgramFilter::for_package(
                 &layouts[rank].dense,
                 world == 2,
                 fitq_prefill.dense(),
                 fitq_decode.is_int8(),
-            );
+                package.family_metadata("dense_trellis_k6")?,
+            )?;
             let (loaded, skipped) = package.load_matching(|s| filter.matches(s))?;
             tracing::info!(
                 rank,
@@ -775,6 +801,54 @@ mod tests {
             }
         }
         filter
+    }
+
+    #[test]
+    fn preload_only_the_admitted_planar_stack_and_its_live_twins() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path())?;
+        let ck = Checkpoint::open(dir.path())?;
+        let mut stacks = Vec::new();
+        for (suffix, widths) in [("", [4096, 256, 256, 4096]), ("_tp2", [2048, 128, 128, 2048])] {
+            stacks.push(json!({
+                "stack": format!("qkv_gate{suffix}"), "input_features": 6656, "output_widths": widths,
+                "bits": 6, "codebook": "fitq_q4k6", "input_owner": widths.iter().sum::<usize>(), "planar": true,
+                "input_program": format!("trellis_input_glimmer_qkv_gate{suffix}_fitq_q4k6_a8_decode"),
+                "core_program": format!("trellis_glimmer_qkv_gate{suffix}_fitq_q4k6_a8_decode"),
+                "output_program": format!("trellis_output_glimmer_qkv_gate{suffix}"),
+            }));
+        }
+        let family = json!({"a8_decode_stacks": stacks});
+        for (rank, world) in [(0, 1), (0, 2), (1, 2)] {
+            let mut dense = ck.weights(rank, world)?.dense;
+            let filter = |dense: &[_], decode| FitqProgramFilter::for_package(dense, world == 2, true, decode, &family);
+            // The generator assigns separate signs. Share Q's record with the
+            // other attention projections exactly as the K6 checkpoint does.
+            assert!(filter(&dense, true)?.stack_programs.is_empty());
+            let q = dense.iter().find(|d| d.stem.ends_with(".self_attn.q_proj")).unwrap();
+            let prefix = q.stem.strip_suffix("q_proj").unwrap().to_owned();
+            let signs = (q.sign_in_record.clone(), q.in_signs_part.clone());
+            dense.retain(|d| d.stem.starts_with(&prefix) && !d.stem.ends_with(".o_proj"));
+            for d in &mut dense {
+                (d.sign_in_record, d.in_signs_part) = signs.clone();
+            }
+            assert!(filter(&dense, false)?.stack_programs.is_empty());
+            let admitted = filter(&dense, true)?;
+            for (i, stack) in stacks.iter().enumerate() {
+                for key in ["input_program", "core_program", "output_program"] {
+                    let name = format!("dense_trellis_k6_{}", stack[key].as_str().unwrap());
+                    for program in [cuteafd_ffi::live_program_name(&name), name] {
+                        assert_eq!(admitted.matches(&program), i + 1 == world, "{program}");
+                    }
+                }
+            }
+            let absent = FitqProgramFilter::for_package(&dense, world == 2, true, true, &json!({}))?;
+            assert!(absent.stack_programs.is_empty());
+            dense[0].marker = 8;
+            assert!(filter(&dense, true)?.stack_programs.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

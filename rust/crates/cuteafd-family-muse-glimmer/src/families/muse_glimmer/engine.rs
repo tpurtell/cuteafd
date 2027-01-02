@@ -1599,13 +1599,17 @@ impl<'a> Rank<'a> {
             let value = self.plane(start + q + k, k)?;
             let gate = self.plane(start + q + 2 * k, q)?;
             let attn_out = self.plane(start + 2 * q + 2 * k, q)?;
-            for (name, out, n) in [
-                ("self_attn.q", query, q),
-                ("self_attn.k", key, k),
-                ("self_attn.v", value, k),
-                ("self_attn.gate", gate, q),
-            ] {
-                project(name, norm, out, h, n)?;
+            if is_prefill || !self.weights.project_attention_stack(
+                &prefix, count, norm, [query, key, value, gate], step_header, stream,
+            )? {
+                for (name, out, n) in [
+                    ("self_attn.q", query, q),
+                    ("self_attn.k", key, k),
+                    ("self_attn.v", value, k),
+                    ("self_attn.gate", gate, q),
+                ] {
+                    project(name, norm, out, h, n)?;
+                }
             }
             self.launch_attention(
                 layer,
