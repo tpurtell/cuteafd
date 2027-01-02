@@ -790,7 +790,24 @@ release_drop_locks() {
     --json
   )
   [[ -z "$container" ]] || cmd+=(--container "$container")
-  out="$("${cmd[@]}" 2>&1)" || status=$?
+  local prev_int_trap="" prev_term_trap="" drop_got_sig=""
+  local defer_int=0 defer_term=0
+  if [[ "$BASHPID" == "$$" ]]; then
+    prev_int_trap="$(trap -p INT)"
+    prev_term_trap="$(trap -p TERM)"
+    if [[ "$prev_int_trap" != "trap -- '' SIGINT" ]]; then
+      defer_int=1
+      trap 'drop_got_sig=INT' INT
+    fi
+    if [[ "$prev_term_trap" != "trap -- '' SIGTERM" ]]; then
+      defer_term=1
+      trap 'drop_got_sig=TERM' TERM
+    fi
+  fi
+  # Isolate `peerswarm resource drop` in its own session so foreground Ctrl-C
+  # (process-group SIGINT) cannot interrupt the partial release mid-transaction
+  # and fence the ticket; defer INT/TERM until lease flags update.
+  out="$(setsid --wait "${cmd[@]}" 2>&1)" || status=$?
   if (( status == 0 )); then
     release_drop_last_reason=ok
     for lock in "$@"; do
@@ -808,16 +825,23 @@ release_drop_locks() {
       esac
     done
     echo "== released [$locks_csv] from ticket #$release_build_ticket_seq =="
-    return 0
-  fi
-  if [[ "$out" == *"handoff credit"* || "$out" == *"#876"* ]]; then
+  elif [[ "$out" == *"handoff credit"* || "$out" == *"#876"* ]]; then
     release_drop_last_reason=option_z
     echo "== keeping [$locks_csv] held on ticket #$release_build_ticket_seq (Option Z handoff-credit refusal; build continues): $out ==" >&2
   else
     release_drop_last_reason=refused
     echo "== partial release of [$locks_csv] refused on ticket #$release_build_ticket_seq; keeping lock(s) held: $out ==" >&2
   fi
-  return 1
+  if (( defer_int == 1 )); then
+    if [[ -n "$prev_int_trap" ]]; then eval "$prev_int_trap"; else trap - INT; fi
+  fi
+  if (( defer_term == 1 )); then
+    if [[ -n "$prev_term_trap" ]]; then eval "$prev_term_trap"; else trap - TERM; fi
+  fi
+  if [[ -n "$drop_got_sig" ]]; then
+    kill -"$drop_got_sig" $$
+  fi
+  (( status == 0 )) && return 0 || return 1
 }
 
 release_verify_seed_memory() {
@@ -836,9 +860,9 @@ release_pending_cleanup() {
   local rc=$?
   trap - EXIT
   trap '' INT TERM
-  [[ -z "${coordinator_container:-}" ]] || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
+  [[ -z "${coordinator_container:-}" ]] || timeout -k 2 30 docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
   if (( release_build_granted == 1 && ${release_preserve_pending:-0} == 0 )); then
-    docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+    timeout -k 2 30 docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
     release_cleanup_staged_archive
   fi
   if (( release_build_granted == 1 )); then
@@ -945,6 +969,7 @@ prepare_pinned_source_dependencies() {
 release_need timeout
 release_need mkfifo
 release_need setsid
+release_need setpriv
 
 # Acquire the canonical release lease atomically (no --exclusive, no legacy fallback)
 # and drop export-mem, the granted seed Spark, and build as each phase completes.
@@ -956,8 +981,10 @@ release_build_lock_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-release-lock.XXXXXX
 echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): $release_hold_spec_desc =="
 # Isolate the holder in its own session so foreground Ctrl-C (SIGINT to our
 # process group) does not free the Spark lease while remote cancellation and
-# pending-tag cleanup are still running; release_pending_cleanup stops it last.
-setsid "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
+# pending-tag cleanup are still running; setpriv --pdeathsig TERM ensures a
+# hard kill (SIGKILL) of build.sh while queued or held still terminates the
+# holder immediately instead of orphaning a queued/granted lease.
+setsid setpriv --pdeathsig TERM "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
   --locks release-build,export-mem,build,sparks:1 \
   ${release_hold_pool_args[@]+"${release_hold_pool_args[@]}"} \
   --wait "$release_build_lock_timeout" \
@@ -2157,7 +2184,7 @@ verify_host_labels() {
 }
 
 cleanup_pending_on_failure() {
-  timeout 30 ssh "${release_ssh_opts[@]}" "$host" docker image rm "$pending_image" >/dev/null 2>&1 || true
+  timeout -k 2 30 ssh "${release_ssh_opts[@]}" "$host" docker image rm "$pending_image" >/dev/null 2>&1 || true
 }
 
 case "$op" in
@@ -2269,6 +2296,13 @@ release_phase5_report_state() {
       echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
       echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
       echo "    2. Move coordinator tag LAST (after ALL Spark hosts promote): docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}' && docker image rm '${COORDINATOR_DOCKER_INFERENCE:-<pending>}'"
+    } >&2
+  elif [[ "$op" == load ]]; then
+    {
+      echo "== Phase 5 load failed on $failed_host (exit $status); rolling back pending release artifacts =="
+      echo "  completed load host(s) before failure: $completed_csv"
+      echo "  remaining load host(s): $remaining_csv"
+      echo "  No complete image tags were moved; pending coordinator/Spark images and the staged archive will be removed on exit, and a new build is needed."
     } >&2
   fi
 }

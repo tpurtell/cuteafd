@@ -32,7 +32,9 @@ build_supervise_cleanup() {
     kill -TERM -- "-$pid" 2>/dev/null || true
   done
   for callback in ${build_leg_cancellations[@]+"${build_leg_cancellations[@]}"}; do
-    "$callback" || printf 'WARNING: %s cancellation failed; inspect %s\n' "$build_context" "$build_log_dir" >&2
+    # Reset TERM in the callback subshell (keeping INT ignored) so callers
+    # using `timeout 30 ssh` without `-k` can still terminate a hung child.
+    (trap - TERM; "$callback") || printf 'WARNING: %s cancellation failed; inspect %s\n' "$build_context" "$build_log_dir" >&2
   done
   # Stop descendants as well as leaders, allowing bounded time for EXIT traps.
   sleep 2
