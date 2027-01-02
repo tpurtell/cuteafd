@@ -801,20 +801,41 @@ def test_installed_expert_plan():
                             *options], check=True, env=env)
             packages.append(dict(family=family, options=options,
                                  metadata=json.loads((root / family / output).read_bytes())))
+        discovered = root / "discovered.json"
+        command.extend(["--expert-aot-discover", str(discovered)])
+        # This checkpoint does not fit on one 96 GiB card. A failed solve
+        # must never create an installed group or publish the replay bundle.
+        single = list(command)
+        single[single.index("--rtx") + 1] = "1"
+        refused = subprocess.run(single, env=env, capture_output=True, text=True)
+        assert refused.returncode and "expert admission refused before compilation" in refused.stderr, refused.stderr
+        assert not discovered.exists() and not (root / "pins").exists()
+        assert not list(root.rglob("*.so"))
+        missing = subprocess.run(command, env=offline, capture_output=True, text=True)
+        assert missing.returncode and "offline planning requires" in missing.stderr, missing.stderr
+        cold = root / "cold.json"
+        cold.write_text(json.dumps(dict(schema=1, packages=packages[:1])))
+        missing = subprocess.run([*command[:-2], "--expert-aot-bundle", str(cold)],
+                                 env=offline, capture_output=True, text=True)
+        assert missing.returncode and "offline EXL3 package miss" in missing.stderr, missing.stderr
+        assert plan(env) == reference
+        command[-2] = "--expert-aot-bundle"
+        assert plan(offline) == reference
+        del command[-2:]
+        assert json.loads(discovered.read_bytes()) == dict(schema=1, packages=packages[:1])
         bundle = root / "bundle.json"
         bundle.write_text(json.dumps(dict(schema=1, packages=packages)))
         command.extend(["--expert-aot-bundle", str(bundle)])
         missing = subprocess.run(command, env=offline, capture_output=True, text=True)
-        assert missing.returncode and "offline EXL3 package miss" in missing.stderr, missing.stderr
+        assert missing.returncode and "offline FP8 package miss" in missing.stderr, missing.stderr
         for mode in (env, offline):
             actual = plan(mode)
             assert actual == reference
             assert not list(root.glob("plan-*"))
             assert not list(scratch.glob("plan-*"))
         pins = list((root / "pins").glob("plan-*.pin"))
-        assert len(pins) == 2
+        assert sorted(len(json.loads(pin.read_bytes())["group_keys"]) for pin in pins) == [1, 1, 2, 2]
         for pin in pins:
-            assert len(json.loads(pin.read_bytes())["group_keys"]) == 2
             with pin.open() as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         packages[1]["options"][-1] = "1,128"

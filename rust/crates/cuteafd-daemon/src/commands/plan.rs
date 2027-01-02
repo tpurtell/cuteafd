@@ -1,4 +1,5 @@
 //! `cuteafd plan`: inspect a checkpoint and report what this build can serve.
+mod discovery;
 mod expert_aot;
 use anyhow::{Context, Result};
 use cuteafd_loader_plan::{plan::budget_bytes, plan::render, plan::ExpertPlacement, plan::PlanError, plan::PlanOptions};
@@ -2314,6 +2315,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let input = input.context("full planner input missing after role-inventory dispatch")?;
     // Hold every linked group through all planning passes, including early returns.
     let _expert_workspace = expert_aot::prepare(&args, &mut options)?;
+    let prediction = if let Some(path) = args.expert_aot_discover.as_deref() {
+        anyhow::ensure!(!path.try_exists()?, "expert bundle output already exists: {}", path.display());
+        let original = options.clone();
+        Some((path, discovery::predict(&args, &input, &mut options)?, original))
+    } else { None };
     if args.spark_range {
         let columns = input.spark_ranges(&options)?;
         if args.json { println!("{}", serde_json::to_string_pretty(&columns)?); }
@@ -2322,6 +2328,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let (mut report, mark_mib) = plan_marks(&args, &options, &input.checkpoint().config, |options|
         input.plan_spark_count(options, args.available_sparks, args.spark_ranks))?;
+    let _discovered_workspace = if let Some((path, demand, original)) = prediction {
+        anyhow::ensure!(report.executable(), "expert admission refused before compilation: {}", not_servable_reasons(&report));
+        options = original;
+        Some(demand.finish(path, &mut options)?)
+    } else { None };
     if let Some(mark_mib) = mark_mib { settings.insert("prefix_cache_mark_mib".into(), setting(mark_mib)); }
     if let Some(decision) = &report.exl3_decode {
         settings.insert("exl3_decode".into(), setting(exl3_decode_setting(&args, decision)));
@@ -7529,6 +7540,7 @@ mod tests {
             workspace_manifest: None,
             ernie_draft_qualification: None,
             expert_aot_bundle: None,
+            expert_aot_discover: None,
         }
     }
 

@@ -15,19 +15,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Bundle {
-    schema: u32,
-    packages: Vec<Demand>,
+pub(super) struct Bundle {
+    pub(super) schema: u32,
+    pub(super) packages: Vec<Demand>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Demand {
-    family: String,
-    metadata: Value,
-    options: Vec<String>,
+pub(super) struct Demand {
+    pub(super) family: String,
+    pub(super) metadata: Value,
+    pub(super) options: Vec<String>,
 }
 
 pub(super) struct Workspace {
@@ -108,20 +108,13 @@ pub(super) fn prepare(args: &PlanArgs, options: &mut PlanOptions) -> Result<Opti
     let Some(path) = &args.expert_aot_bundle else {
         return Ok(None);
     };
-    let layout = options
-        .layout
-        .as_mut()
-        .context("expert AOT requires layout planning")?;
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let bundle: Bundle = serde_json::from_slice(&bytes)?;
-    ensure!(
-        bundle.schema == 1 && !bundle.packages.is_empty(),
-        "expected nonempty expert AOT bundle v1"
-    );
-    let l1 = PathBuf::from(
-        env::var_os("CUTEAFD_KERNEL_CACHE_DIR").context("missing CUTEAFD_KERNEL_CACHE_DIR")?,
-    );
-    let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+    resolve(&bytes, options).map(Some)
+}
+
+pub(super) fn private_view(
+    layout: &mut cuteafd_loader_plan::plan::layout::LayoutOptions,
+) -> Result<tempfile::TempDir> {
     let image = Path::new("/opt/cuteafd");
     let default = image.join("share/PROGRAMS.json");
     let source = layout.workspace_manifest.as_deref().unwrap_or(&default);
@@ -144,6 +137,30 @@ pub(super) fn prepare(args: &PlanArgs, options: &mut PlanOptions) -> Result<Opti
     if native.try_exists()? {
         symlink(native.canonicalize()?, share.join("V41_EXPERT_WORKSPACES"))?;
     }
+    // Placement probes both share/ and ../lib/. Keep both inside the private
+    // workspace so a missing layout cannot fall back to a baked expert package.
+    symlink("share", root.path().join("lib"))?;
+    layout.workspace_manifest = Some(programs);
+    Ok(root)
+}
+
+pub(super) fn resolve(bytes: &[u8], options: &mut PlanOptions) -> Result<Workspace> {
+    let layout = options
+        .layout
+        .as_mut()
+        .context("expert AOT requires layout planning")?;
+    let bundle: Bundle = serde_json::from_slice(bytes)?;
+    ensure!(
+        bundle.schema == 1 && !bundle.packages.is_empty(),
+        "expected nonempty expert AOT bundle v1"
+    );
+    let l1 = PathBuf::from(
+        env::var_os("CUTEAFD_KERNEL_CACHE_DIR").context("missing CUTEAFD_KERNEL_CACHE_DIR")?,
+    );
+    let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+    let root = private_view(layout)?;
+    let share = root.path().join("share");
+    let image = Path::new("/opt/cuteafd");
     let mut groups = Vec::new();
     for demand in bundle.packages {
         let installed = InstalledExperts::load(image, &demand.family)?;
@@ -171,9 +188,6 @@ pub(super) fn prepare(args: &PlanArgs, options: &mut PlanOptions) -> Result<Opti
     let pin = pin_launch(&l1, id, &keys, &[], || {
         groups.iter().try_for_each(|(_, group)| group.revalidate())
     })?;
-    // Placement probes both share/ and ../lib/. Keep both inside the private
-    // workspace so a missing layout cannot fall back to a baked expert package.
-    symlink("share", root.path().join("lib"))?;
     for (family, group) in &groups {
         let manifest = serde_json::from_slice(&fs::read(group.package().join("manifest.json"))?)?;
         let name = package_name(family, &manifest)?;
@@ -185,14 +199,14 @@ pub(super) fn prepare(args: &PlanArgs, options: &mut PlanOptions) -> Result<Opti
     use sha2::{Digest, Sha256};
     eprintln!(
         "[aot] coordinator plan expert_bundle_sha256={:x} pinned_groups={}",
-        Sha256::digest(&bytes),
+        Sha256::digest(bytes),
         keys.len()
     );
-    layout.workspace_manifest = Some(programs);
-    Ok(Some(Workspace {
+
+    Ok(Workspace {
         _root: root,
         _pin: pin,
-    }))
+    })
 }
 
 #[cfg(test)]

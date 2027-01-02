@@ -2003,6 +2003,15 @@ output or toolchain arguments. The planner resolves the selected packages in
 Set `CUTEAFD_AOT_OFFLINE=1` to require cache hits. This requires the installed
 coordinator compiler kit and leaves serving defaults unchanged.
 
+For V4.1 native EXL3 on local RTX, use `cuteafd plan --layout --expert-aot-discover FILE`
+with `--spark-ranks 0 --speculator off --exl3-prefill exact --exl3-decode exact`.
+This internal preflight derives the coordinator package from checkpoint headers,
+TP width and resolved prefill capacity. It runs metadata prediction in an export
+slot, admits against that prediction, then resolves and pins the verified package.
+It writes the bundle to a new file for Python-free offline replay with
+`--expert-aot-bundle FILE`. Discovery requires Python and online cache mode.
+Serving and the default planner still use installed manifests.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults
