@@ -64,7 +64,7 @@ use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::formats::fitq2::routed_shard;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1036,6 +1036,37 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     spent: TickParts,
 }
 
+/// What a boundary does besides moving the transfers and repacks under way on.
+#[derive(Clone, Copy)]
+struct Doing<'g> {
+    /// Ready swaps and the decode sets asked for change the map, unless a round holds it.
+    commit: bool,
+    /// The decode sets are among that.
+    share: bool,
+    /// A decode step has ended: its use counts, decisions come at their interval, and swaps are watched for their worth.
+    decode: bool,
+    order: Order<'g>,
+}
+
+/// Where new swaps come from.
+#[derive(Clone, Copy)]
+enum Order<'g> {
+    Nothing,
+    Policy,
+    /// The controller's goal. Without a decode step it is followed at every boundary.
+    Goal(&'g control::Controller),
+}
+
+impl<'g> Order<'g> {
+    fn by(controller: &'g control::Controller) -> Self {
+        match (controller.allows_new_swaps(), controller.is_moving_to_goal()) {
+            (false, _) => Self::Nothing,
+            (true, false) => Self::Policy,
+            (true, true) => Self::Goal(controller),
+        }
+    }
+}
+
 /// Host nanoseconds of one tick by part, only measured under the trace.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TickParts {
@@ -1490,7 +1521,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     buffered,
                 );
             } else {
-                // Defer the `swap_eval_ns` watch until the next ordering tick (`allow_order = true`)
+                // Defer the `swap_eval_ns` watch until the next decode tick
                 // so prefill-only wall time is never scored as zero decode waves (#1743 / #1649).
                 self.policy.commit_swap_deferred_watch(
                     ready.layer_id,
@@ -1650,11 +1681,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit, true)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: true, share: true, decode: true, order: Order::Policy })
     }
 
-    /// Non-blocking mid-round transfer pump (`allow_commit = false`): advances `#1518` pulls into
+    /// Non-blocking mid-round transfer pump, which commits nothing: advances `#1518` pulls into
     /// async GPU repacks, releases staging slots of completed repacks into [`Self::ready_commits`],
     /// reclaims strictly-older retired bundles, and launches new `#1518` pulls WITHOUT ever
     /// mutating `MasterResidentTable` or advancing `global_epoch`.
@@ -1667,10 +1697,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, false, true)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: false, share: true, decode: true, order: Order::Policy })
     }
 
-    /// Non-blocking transfer landing (`allow_order = false`, `#1743` / `#1649`): polls finished
+    /// Non-blocking transfer landing (no decode step, `#1743` / `#1649`): polls finished
     /// step/repack fences, advances already-ordered `#1518` pulls and async GPU repacks, frees
     /// staging slots, and commits ready swaps when unpinned, WITHOUT ingesting decode route
     /// deltas, starting or maturing decode swap watches (watches for swaps committed here start on
@@ -1683,8 +1713,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, None, is_step_complete, allow_commit, false)
+        self.tick_inner(now_ns, None, is_step_complete, Doing { commit: true, share: true, decode: false, order: Order::Nothing })
     }
 
     /// When to land again although no transfer has ended: for a repack that runs, and when the quarantine of a cancelled transfer
@@ -1696,6 +1725,73 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 Some(Duration::from_nanos((since_ns + self.cancelling_quarantine_ns).saturating_sub(now_ns)).max(REPACK_LOOK)),
             _ => None,
         }).min()
+    }
+
+    /// When to look again for a swap that could not be ordered, although nothing rings then: the pace of a measurement allows the next
+    /// one, the wait after a failed transfer ends, or the last step lets go of the slots it may still read.
+    pub fn order_again(&self, now_ns: u64) -> Option<Duration> {
+        if self.transport_down { return None; }
+        // Before that none of the others helps.
+        if let Some(at) = self.next_order_ns.filter(|&at| at > now_ns) { return Some(Duration::from_nanos(at - now_ns).max(REPACK_LOOK)); }
+        let cooled = self.policy.next_cooled_ns(now_ns).map(|at| Duration::from_nanos(at - now_ns).max(REPACK_LOOK));
+        let read = (self.master.retiring_count() > 0 && !self.is_map_pinned()).then_some(REPACK_LOOK);
+        cooled.into_iter().chain(read).min()
+    }
+
+    /// The experts on the card, per layer.
+    fn residents(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        self.master.layers().map(|(&layer, state)| (layer, state.resident_experts().into_iter().collect())).collect()
+    }
+
+    /// [`Self::residents`] once every swap under way that is not being given up has changed the map.
+    fn projected_residents(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut map = self.residents();
+        let ready = self.ready_commits.iter().map(|swap| (swap.layer_id, swap.promote_expert, swap.evict_expert));
+        let moving = self.slot_transfers.iter().flatten().filter(|swap| !swap.aborting)
+            .map(|swap| (swap.layer_id, swap.promote_expert, swap.evict_expert));
+        for (layer, promote, evict) in ready.chain(moving) {
+            if let Some(residents) = map.get_mut(&layer) {
+                residents.remove(&evict);
+                residents.insert(promote);
+            }
+        }
+        map
+    }
+
+    /// Up to `budget` moves towards the controller's goal, the most used experts first and at most one per pool, and how many
+    /// more wait for a free slot. Neither threshold nor hold time apply. An expert whose transfer failed waits as long as it would
+    /// for the policy; the others go on.
+    fn choose_goal_swaps(
+        &self, now_ns: u64, budget: usize, blocked_pools: &BTreeSet<(usize, policy::SwapPoolKey)>, controller: &control::Controller,
+    ) -> Result<(Vec<SwapDecision>, usize)> {
+        let moves = controller.next_goal_moves(&self.projected_residents(), |layer, expert| {
+            self.policy.expert_score(layer, expert).unwrap_or(0.0)
+        })?;
+        let (mut chosen, mut stalled, mut pools) = (Vec::new(), 0, BTreeSet::new());
+        for step in moves {
+            if chosen.len() == budget { break; }
+            let layer = step.layer_id;
+            let busy = |expert| self.policy.is_in_flight(layer, expert) == Some(true) || self.policy.is_retiring(layer, expert) == Some(true);
+            if busy(step.promote_expert) || busy(step.evict_expert) || self.policy.cools_down(layer, step.promote_expert, now_ns) { continue; }
+            let pool = controller.layout().pool_key(layer, step.pool_id)
+                .with_context(|| format!("layer {layer}: no pool {} for a goal", step.pool_id))?;
+            if pools.contains(&(layer, pool)) { continue; }
+            if blocked_pools.contains(&(layer, pool)) {
+                stalled += 1;
+                continue;
+            }
+            pools.insert((layer, pool));
+            chosen.push(SwapDecision {
+                layer_id: layer,
+                promote_expert: step.promote_expert,
+                evict_expert: step.evict_expert,
+                pool,
+                promote_score: step.promote_score,
+                evict_score: step.evict_score,
+                ratio: if step.evict_score <= 0.0 { f64::INFINITY } else { step.promote_score / step.evict_score },
+            });
+        }
+        Ok((chosen, stalled))
     }
 
     /// Adds drained route deltas to the counts. Nothing is decided or moved here.
@@ -1713,15 +1809,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         now_ns: u64,
         route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
-        allow_commit: bool,
-        allow_order: bool,
+        doing: Doing<'_>,
     ) -> Result<TickSummary>
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let allow_commit = allow_commit && !self.is_map_pinned();
+        let Doing { commit, share, decode, order } = doing;
+        let commit = commit && !self.is_map_pinned();
         // Asked before the slots move on, as the driver asked it to drain the route deltas.
-        let due = allow_order && self.decision_due(now_ns);
+        let due = decode && self.decision_due(now_ns);
         let mut summary = TickSummary::default();
         self.spent = TickParts::default();
         let begun = self.clock();
@@ -1738,11 +1834,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.spent.fences = fenced - begun;
 
         // 2. Observe drained route deltas: they belong to steps before the commits below.
-        //    Land-only prefill boundaries (`allow_order = false`) skip decode watch start and
+        //    Boundaries without a decode step (`decode = false`) skip decode watch start and
         //    maturation so prefill-only wall-clock time never scores watched decode swaps with
-        //    zero decode waves; watches for swaps committed here start on the next ordering tick.
+        //    zero decode waves; watches for swaps committed here start on the next decode tick.
         if let Some(deltas) = route_deltas { self.observe(now_ns, deltas); }
-        if allow_order {
+        if decode {
             let observer = self.observer.as_deref();
             for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
                 self.telemetry.swaps_matured += 1;
@@ -1766,8 +1862,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             // Completed before the mode changed, held back by a pin.
             while let Some(ready) = self.ready_commits.pop_front() { self.discard_repack(ready)?; }
         }
-        if allow_commit && !self.ready_commits.is_empty() {
-            summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
+        if commit && !self.ready_commits.is_empty() {
+            summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, decode)?;
         }
 
         // 3. Advance every active staging slot across all `1..=CARDS` RTX cards.
@@ -2082,8 +2178,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     continue;
                 }
                 self.ready_commits.push_back(ready);
-                if allow_commit {
-                    summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
+                if commit {
+                    summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, decode)?;
                 } else {
                     self.telemetry.swaps_deferred_by_pin += 1;
                     summary.swaps_deferred += 1;
@@ -2099,14 +2195,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
-        if allow_commit { self.take_decode_sets()?; }
+        if commit && share { self.take_decode_sets()?; }
 
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
-        // 4. Schedule new pulls if ordering is enabled, transport is live, and capacity allows.
+        // 4. Schedule new pulls if this boundary chooses swaps, transport is live, and capacity allows.
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        if due && !self.transport_down && self.pull.is_some() && self.controls.order
+        let chooses = match order { Order::Nothing => false, Order::Policy => due, Order::Goal(_) => due || !decode };
+        if chooses && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {
             let max_in_flight = self.policy.config().max_in_flight;
             let budget = self
@@ -2117,7 +2214,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             let budget = if self.controls.interval_ns > 0 { budget.min(1) } else { budget };
             if budget > 0 {
                 let blocked = self.master.pools_without_free_slots();
-                let (decisions, stalled) = self.policy.choose_swaps(now_ns, budget, &blocked);
+                let (decisions, stalled) = match order {
+                    Order::Goal(controller) => self.choose_goal_swaps(now_ns, budget, &blocked, controller)?,
+                    _ => self.policy.choose_swaps(now_ns, budget, &blocked),
+                };
                 self.telemetry.k_stage_stalls += stalled as u64;
                 for dec in decisions {
                     let Some(slot) = self.staging.first_free_slot() else {

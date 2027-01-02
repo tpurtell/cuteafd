@@ -109,7 +109,7 @@ struct SingleCardRingLink {
     heads: Vec<u64>,
     card_ptr: (*mut u8, usize),
     data_done: Arc<(Mutex<usize>, Condvar)>,
-    /// While it is set no data comes: the transfer stays under way. After a second without data its ticket ends as stalled.
+    /// While it is set the Spark does nothing: the transfer stays under way. After a second its ticket ends as stalled.
     held: Arc<AtomicBool>,
 }
 
@@ -127,9 +127,11 @@ impl Link for SingleCardRingLink {
                 for i in 0..count {
                     self.arena.word(ORDERS, index + i).store(words[i], Release);
                 }
+                if self.held.load(Acquire) { return Ok(true); }
                 self.producer.step(BATCH)?;
                 self.producer.step(0)?;
             }
+            Op::Head if self.held.load(Acquire) => {}
             Op::Head => {
                 self.producer.step(BATCH)?;
                 self.producer.step(0)?;
@@ -137,7 +139,6 @@ impl Link for SingleCardRingLink {
                     self.heads[i] = self.arena.word(STATUS, i).load(Acquire);
                 }
             }
-            Op::Data { .. } if self.held.load(Acquire) => return Ok(false),
             Op::Data { slot, bytes, card: _, offset } => {
                 let src = self.arena.bytes(slot * PIECE, bytes);
                 let (base, len) = self.card_ptr;
@@ -356,7 +357,9 @@ fn single_card_parts<'a>(
             routed_tp: 1,
         },
         1,
-    )?;
+    )?
+    // With room for a prefill share, which only some tests attach.
+    .with_prefill_bitsets(staging.experts, 1)?;
     let specs = fitq2_startup_layer_specs(&view, &[(layer_id, prefix.to_owned(), 1u8, false)], 1, 0)?;
     let plan = plan_balanced_static_startup_fill(
         &specs,
