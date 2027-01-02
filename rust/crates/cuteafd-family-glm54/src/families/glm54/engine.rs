@@ -75,6 +75,7 @@ pub struct Cache<'a> {
     keys: Rc<Allocation<'a>>,
     /// BMS records: the rows of the pages that are still open.
     pub open: Option<OpenPages<'a>>,
+    pub(super) miss: Option<Rc<super::record_scratch::MissScratch<'a>>>,
 }
 
 impl<'a> Cache<'a> {
@@ -104,6 +105,7 @@ impl<'a> Cache<'a> {
             keys: alloc(layout.index_bytes()?, Tag::kv("glm54/index-keys"))?,
             layout,
             open: None,
+            miss: None,
         })
     }
 
@@ -328,6 +330,7 @@ impl<'a> Engine<'a> {
                 .map(|arena| Owner::device(arena.layout().id(), arena.allocation().raw_buffer())));
             out.extend([("kv", &*gpu.cache.records), ("index", &*gpu.cache.keys)]
                 .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), owner.raw_buffer())));
+            if let Some(miss) = &gpu.cache.miss { out.push(miss.owner(n)); }
             out.push(Owner::device(format!("glm54.scratch.{n}"), gpu.scratch.raw_buffer()));
             out.push(gpu.weights.owner()?);
             out.extend(gpu.projections.owners(n));

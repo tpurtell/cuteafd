@@ -341,7 +341,7 @@ impl Planned {
                 Ok(delivered.weights)
             },
         )?;
-        Ok((engine, mounted))
+        Ok((self.provision_record_scratch(engine)?, mounted))
     }
 }
 
