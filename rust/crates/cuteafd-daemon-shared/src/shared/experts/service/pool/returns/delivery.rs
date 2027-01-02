@@ -239,14 +239,15 @@ pub(in crate::shared::experts::service::pool) fn check(
         card.expert_id = key.victim;
     }
     let saved = credits[1].slot;
-    for change in [
-        |s: &mut super::Reservation| s.session += 1,
+    let changes: [fn(&mut super::Reservation); 6] = [
+        |s| s.session += 1,
         |s| s.mr_generation += 1,
         |s| s.slot_generation -= 1,
         |s| s.bundle.fc1_local += 1,
         |s| s.bundle.fc2_local += 1,
         |s| s.key.id = PromotionId(24),
-    ] {
+    ];
+    for change in changes {
         change(&mut credits[1].slot);
         assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
         credits[1].slot = saved;
