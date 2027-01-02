@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
 import errno
@@ -63,6 +64,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -153,7 +155,8 @@ HARD_PROTECTED_NAMES = frozenset({'rollout-backups', 'kache'})
 PLACEMENT_LINK_DIRS = ('', 'by-key')
 TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
-CLEANUP_CLASSES = ('scraps', 'build-caches', 'docker', 'all')
+CLEANUP_CLASSES = ('scraps', 'build-caches', 'docker', 'logit-dumps', 'all')
+LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS = 72.0
 DOCKER_GC_MIN_AGE_HOURS = 48.0
 QUAL_IMAGE_MIN_AGE_HOURS = 168.0
 DOCKER_GC_MAX_UNTIL_HOURS = 2_000_000  # ~228y: pre-1970 epoch & safely below Go time.Duration int64 max (~2,562,047h)
@@ -15501,6 +15504,1642 @@ def _plan_host_docker_gc(
     return reclaimable, kept, warnings
 
 
+# ------------------------- Explicit Owner-Approved Logit-Dumps (--class logit-dumps) -------------------------
+
+LOGIT_DUMP_APPLY_REFRESH_SECS = 15.0
+_LD_EXTS = ('.bin', '.npy', '.pt')
+_LD_FILENAME_RE = re.compile(r'^(?:logits|.+[._-]logits)\.(?:bin|npy|pt)$', re.IGNORECASE)
+_LD_DUMP_DIR_RE = re.compile(
+    r'^(?:logits|.+[._-]logits|layer[-_]?[0-9]+(?:\.(?:hidden|logits|act|activations|selection|mlp|attn))?'
+    r'|row[-_]?[0-9]+|window[-_]?[0-9]+|[a-z][0-9]{2,3})\.(?:bin|npy|pt)$',
+    re.IGNORECASE,
+)
+_LD_DUMP_DIRS = frozenset({'dump', 'dumps'})
+_LD_ALWAYS_PROTECTED_SUBSTRS = ('f32', 'fp32', 'gold', 'oracle', 'truth', 'official', 'upstream', 'keep', 'sealed')
+_LD_SUBTREE_PROTECTED_SUBSTRS = ('refer', 'teacher', 'expected', 'original', 'baseline', 'canon', 'publish', 'source')
+_LD_SUBTREE_PROTECTED_TOKS = frozenset({'ref', 'refs'})
+_LD_EXCLUDED_STEM_TOKS = frozenset({
+    'token', 'tokens', 'tokenizer', 'hessian', 'hessians', 'hout', 'fisher', 'weight', 'weights',
+    'ckpt', 'checkpoint', 'checkpoints', 'model', 'pytorch', 'lut', 'codebook', 'quant', 'scale',
+    'scales', 'vocab', 'merges', 'config', 'meta', 'metadata', 'manifest', 'index', 'state',
+    'receipt', 'summary', 'schema', 'prompt', 'prompts', 'input', 'inputs', 'calib', 'calibration',
+})
+_LD_NON_ITEM_PREFIXES = frozenset({
+    'sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v', 'rht', 'cuda', 'rocm', 'port', 'pid',
+    'rows', 'row', 'ctx', 'layer', 'layers', 'seed', 'step', 'steps', 'batch', 'b', 'k', 'm', 'n',
+    'd', 'h', 'l', 'w', 't', 'c', 'r', 's', 'p', 'pr', 'mail', 'review', 'job', 'jobs', 'scoring',
+    'capture', 'slot', 'wave',
+})
+_LD_GENERIC_LEAVES = frozenset({
+    'full', 'rows', 'dump', 'dumps', 'logits', 'windows', 'output', 'out', 'run', 'runs',
+    'data', 'v1', 'v2', 'v3', 'v4', 'hw', 'eval', 'evals', 'scores',
+})
+_LD_SEG_SPLIT_RE = re.compile(r'[^a-z0-9]+')
+_LD_TRAIL_DIGITS_RE = re.compile(r'[0-9]+$')
+_LD_YEAR_RE = re.compile(r'^(?:19|20)[0-9]{2}$')
+_LD_2D_RE = re.compile(r'^[0-9]{2}$')
+_LD_ISO_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}$')
+_LD_ISO_DATE_SUB_RE = re.compile(r'(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}')
+_LD_SLUG_ITEM_RE = re.compile(r'^([a-z]{2,})([1-9][0-9]{2,4})$')
+_LD_KEEP_WORD_RE = re.compile(r'\bKEEP\b')
+_LD_KEEP_PHRASE_RE = re.compile(r"\b(?:do\s+not\s+delete|don't\s+delete|do-not-delete|last\s+copy)\b", re.IGNORECASE)
+_LD_CLOSED_ITEMS = frozenset({'done', 'closed', 'cancelled'})
+_LD_CLOSED_REVIEWS = frozenset({'approved', 'closed', 'cancelled', 'waived', 'superseded'})
+_LD_CLOSED_ASKS = frozenset({'answered', 'closed', 'cancelled', 'dismissed'})
+_LD_ACTIVE_JOBS = frozenset({'running', 'staging', 'dispatching', 'queued'})
+_LD_ACTIVE_LEASES = frozenset({'held', 'queued'})
+_LD_REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
+    'items': ('id', 'status', 'title', 'body', 'worktree_path', 'branch'),
+    'item_comments': ('item_id', 'body'),
+    'artifacts': ('item_id', 'rel_path', 'description', 'title'),
+    'jobs': ('id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status', 'item_id'),
+    'messages': ('acked_at', 'subject', 'body', 'artifact_path', 'kind', 'item_id'),
+    'operator_asks': ('status', 'subject', 'body', 'artifact_path', 'item_id'),
+    'reviews': ('id', 'status', 'artifact_path', 'branch', 'item_id', 'summary', 'report_path'),
+    'resource_tickets': ('seq', 'state', 'resources_json', 'command', 'task', 'job_id'),
+}
+_LD_DYNAMIC_CHARS = frozenset('${}[]*?%()')
+_LD_WORK_DATA_REF_RE = re.compile(r'(?:^|[\s"\'`=:(,;{\[])(?:[^\s"\'`;|&)>]*?/)?work/data(?:/([^\s"\'`;|&)>]*))?')
+_LD_DATE_PREFIX_RE = re.compile(r'(?<![0-9A-Za-z_])((?:19|20)[0-9]{2}/[01][0-9]/[0-3][0-9])(?:/([^\s"\'`;|&)>]*))?')
+_LD_DATA_FILE_RE = re.compile(
+    r'(?:^|[\s"\'`=:(,;])((?:/|\./|\.\./)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:json|txt|list|yaml|yml|csv|tsv|cfg))(?=$|[\s"\'`;|&),:\]])',
+    re.IGNORECASE,
+)
+_LD_ABS_PATH_RE = re.compile(r'(?:^|[\s"\'`=:(,;])(/[A-Za-z0-9_./+-]{2,})(?=$|[\s"\'`;|&),:\]])')
+_LD_SYMLINK_SKIP_DIRS = frozenset({
+    '.git', 'gc-archive', 'host-gc', 'host-storage', 'remote-units',
+    'target', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages',
+})
+_LD_WRAPPER_ARG_FLAGS = {
+    'timeout': frozenset({'-k', '-s', '--kill-after', '--signal'}),
+    'nice': frozenset({'-n', '--adjustment'}),
+    'choom': frozenset({'-n', '-p', '--adjust', '--pid'}),
+    'ionice': frozenset({'-c', '-n', '-p', '--class', '--classdata'}),
+    'stdbuf': frozenset({'-i', '-o', '-e', '--input', '--output', '--error'}),
+    'env': frozenset({'-u', '--unset', '-C', '--chdir', '-S', '--split-string'}),
+}
+_LD_ROWS_JSON_MAX = 16 << 20
+_LD_NOTE_MAX = 512 << 10
+_LD_SCAN_MAX_DEPTH = 16
+_LD_SCAN_MAX_ENTRIES = 200_000
+_LD_SYMLINK_MAX_DEPTH = 7
+_LD_SYMLINK_MAX_ENTRIES = 500_000
+
+
+def _ld_totals(**overrides) -> dict:
+    base = {
+        'reclaimable_containers': 0, 'reclaimable_paths': 0, 'reclaimable_build_caches': 0,
+        'reclaimable_docker_images': 0, 'reclaimable_docker_bytes': 0, 'reclaimable_bytes': 0,
+        'kept_containers': 0, 'kept_paths': 0, 'kept_docker_images': 0, 'kept_bytes': 0,
+        'removed_containers': 0, 'removed_paths': 0, 'removed_build_caches': 0,
+        'removed_docker_images': 0, 'reclaimed_docker_bytes': 0,
+        'reclaimed_bytes_allocated': 0, 'reclaimed_bytes_df': 0,
+    }
+    base.update(overrides)
+    return base
+
+
+def normalize_approved_logit_runs(raw_runs) -> list[str]:
+    """Validate and canonically normalize explicit owner-approved run paths beneath work/data/."""
+    if raw_runs is None:
+        raise ValueError('--class logit-dumps requires at least one --approved-run or --approved-runs-file')
+    if isinstance(raw_runs, (str, bytes, Path)):
+        raw_runs = [raw_runs]
+    out: set[str] = set()
+    for entry in raw_runs:
+        if not isinstance(entry, str):
+            raise ValueError(f'approved run must be a string path relative to work/data/: {entry!r}')
+        text = entry.strip()
+        if not text or '\x00' in text or '\\' in text or text.startswith(('~', '/')):
+            raise ValueError(f'approved run must be a clean relative path under work/data/: {entry!r}')
+        norm = text.rstrip('/')
+        if not norm or '//' in norm:
+            raise ValueError(f'invalid approved run path: {entry!r}')
+        parts = tuple(norm.split('/'))
+        if any(p in ('', '.', '..') or p.startswith('.') for p in parts):
+            raise ValueError(f'approved run path must not contain traversal or hidden segments: {entry!r}')
+        if parts[0] in WORK_DATA_PROTECTED_TOP_DIRS or parts[:2] == ('work', 'data'):
+            raise ValueError(f'approved run path must target a concrete run beneath work/data/: {entry!r}')
+        if _LD_YEAR_RE.fullmatch(parts[0]):
+            if len(parts) < 4 or not _LD_2D_RE.fullmatch(parts[1]) or not _LD_2D_RE.fullmatch(parts[2]):
+                raise ValueError(f'approved run cannot be a year/month/day dir (require YYYY/MM/DD/<run>): {entry!r}')
+        elif _LD_ISO_DATE_RE.fullmatch(parts[0]):
+            if len(parts) < 2:
+                raise ValueError(f'approved run cannot be a top-level date dir (require YYYY-MM-DD/<run>): {entry!r}')
+        elif parts[0].isdigit():
+            raise ValueError(f'approved run cannot be a numeric top-level dir: {entry!r}')
+        out.add('/'.join(parts))
+    if not out:
+        raise ValueError('--class logit-dumps requires at least one --approved-run or --approved-runs-file')
+    return sorted(out)
+
+
+def load_approved_runs_file(path: Path) -> list[str]:
+    """Read approved run relative paths from FILE (one per line, # comments and blanks ignored)."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
+            raise ValueError(f'--approved-runs-file must be a regular file <= 1 MiB: {path}')
+        raw = path.read_text(encoding='utf-8')
+    except OSError as error:
+        raise ValueError(f'cannot read --approved-runs-file ({path}): {error}') from error
+    return [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith('#')]
+
+
+def _ld_run_root_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+    if len(parts) >= 4 and _LD_YEAR_RE.fullmatch(parts[0]) and _LD_2D_RE.fullmatch(parts[1]) and _LD_2D_RE.fullmatch(parts[2]):
+        return parts[:4]
+    if len(parts) >= 2 and _LD_ISO_DATE_RE.fullmatch(parts[0]):
+        return parts[:2]
+    return parts[:1]
+
+
+@dataclass(frozen=True)
+class _ApprovedRunKeys:
+    approved_rel: str
+    approved_parts: tuple[str, ...]
+    run_root_parts: tuple[str, ...]
+    run_name: str
+    path_variants: tuple[str, ...]
+    name_tokens: tuple[str, ...]
+
+
+def _build_approved_run_keys(approved_rel: str, work_data_dir: Path) -> _ApprovedRunKeys:
+    parts = tuple(approved_rel.split('/'))
+    root_parts = _ld_run_root_parts(parts)
+    root_rel = '/'.join(root_parts)
+    run_name = root_parts[-1]
+    path_variants = tuple(dict.fromkeys((
+        approved_rel, root_rel, f'data/{approved_rel}', f'data/{root_rel}',
+        f'work/data/{approved_rel}', f'work/data/{root_rel}',
+        str(work_data_dir / approved_rel), str(work_data_dir / root_rel),
+    )))
+    toks: list[str] = []
+
+    def _add_tok(val: str) -> None:
+        low = val.strip().lower()
+        if len(low) < 4 or low.isdigit() or low in _LD_GENERIC_LEAVES:
+            return
+        for v in (low, low.replace('-', '_'), low.replace('_', '-')):
+            if v not in toks:
+                toks.append(v)
+
+    _add_tok(run_name)
+    if len(parts) > len(root_parts):
+        sub_rel = '/'.join(parts[len(root_parts) - 1:]).lower()
+        if sub_rel not in toks:
+            toks.append(sub_rel)
+        if len(parts[-1]) >= 6:
+            _add_tok(parts[-1])
+    return _ApprovedRunKeys(approved_rel, parts, root_parts, run_name, path_variants, tuple(toks))
+
+
+def _ld_keep_directive(text: str) -> str:
+    if not text:
+        return ''
+    if _LD_KEEP_WORD_RE.search(text):
+        return 'KEEP'
+    m = _LD_KEEP_PHRASE_RE.search(text)
+    return m.group(0).lower() if m is not None else ''
+
+
+def _ld_mentions_run(text: str, keys: _ApprovedRunKeys) -> bool:
+    if not text:
+        return False
+    if any(_mentions_path(text, pv) for pv in keys.path_variants):
+        return True
+    low = text.lower()
+    for tok in keys.name_tokens:
+        if ('/' in tok and _mentions_path(low, tok)) or ('/' not in tok and _mentions_token(low, tok)):
+            return True
+    return False
+
+
+def _ld_mentions_item_id(text: str, item_ids: set[int] | frozenset[int]) -> int | None:
+    if not text or not item_ids:
+        return None
+    for pat in (r'(?<![A-Za-z0-9_])#([1-9][0-9]{0,6})(?![0-9])', r'(?<![A-Za-z0-9_])item\s+#?([1-9][0-9]{0,6})(?![0-9])'):
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = int(m.group(1))
+            if val in item_ids:
+                return val
+    return None
+
+
+def _ld_run_name_item_ids(run_name: str, known_ids: set[int]) -> set[int]:
+    if not run_name or not known_ids:
+        return set()
+    segs = [s for s in _LD_SEG_SPLIT_RE.split(_LD_ISO_DATE_SUB_RE.sub(' ', run_name.lower())) if s]
+    found: set[int] = set()
+    for idx, seg in enumerate(segs):
+        m = _LD_SLUG_ITEM_RE.fullmatch(seg)
+        if m is not None:
+            if m.group(1) not in _LD_NON_ITEM_PREFIXES and int(m.group(2)) in known_ids:
+                found.add(int(m.group(2)))
+        elif seg.isdigit() and 2 <= len(seg) <= 5 and (idx == 0 or segs[idx - 1] not in _LD_NON_ITEM_PREFIXES):
+            if int(seg) in known_ids:
+                found.add(int(seg))
+    return found
+
+
+def _ld_strip_ext(seg: str) -> str:
+    for ext in _LD_EXTS:
+        if seg.endswith(ext):
+            return seg[:-len(ext)]
+    return seg
+
+
+def _logit_dump_protected_path_reason(file_parts: tuple[str, ...], approved_parts: tuple[str, ...]) -> str:
+    """Two-tier protection: Tier 1 across full path (incl. ancestors); Tier 2 at/below approved root."""
+    last = len(file_parts) - 1
+    for i, part in enumerate(file_parts):
+        seg = _ld_strip_ext(part.lower()) if i == last else part.lower()
+        for sub in _LD_ALWAYS_PROTECTED_SUBSTRS:
+            if sub in seg:
+                return f'protected:always_protected_path:{sub}'
+    for i in range(max(0, len(approved_parts) - 1), len(file_parts)):
+        seg = _ld_strip_ext(file_parts[i].lower()) if i == last else file_parts[i].lower()
+        for sub in _LD_SUBTREE_PROTECTED_SUBSTRS:
+            if sub in seg:
+                return f'protected:subtree_protected_path:{sub}'
+        for tok in _LD_SEG_SPLIT_RE.split(seg):
+            if tok and _LD_TRAIL_DIGITS_RE.sub('', tok) in _LD_SUBTREE_PROTECTED_TOKS:
+                return f'protected:subtree_protected_token:{_LD_TRAIL_DIGITS_RE.sub("", tok)}'
+    return ''
+
+
+def _is_ld_excluded_filename(fname: str) -> bool:
+    low = fname.lower()
+    if not low.endswith(_LD_EXTS):
+        return True
+    stem = _ld_strip_ext(low)
+    return any(_LD_TRAIL_DIGITS_RE.sub('', t) in _LD_EXCLUDED_STEM_TOKS for t in _LD_SEG_SPLIT_RE.split(stem) if t)
+
+
+def _read_fidelity_rows_schema(parent_dir: Path) -> tuple[bool, frozenset[str]]:
+    rows_json = parent_dir / 'rows.json'
+    try:
+        fd = os.open(rows_json, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC)
+    except OSError:
+        return False, frozenset()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _LD_ROWS_JSON_MAX:
+            return False, frozenset()
+        raw = os.read(fd, _LD_ROWS_JSON_MAX + 1)
+    except OSError:
+        return False, frozenset()
+    finally:
+        os.close(fd)
+    if len(raw) > _LD_ROWS_JSON_MAX:
+        return False, frozenset()
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return False, frozenset()
+    if not isinstance(doc, dict) or doc.get('schema') != 'cuteafd.fidelity.rows/1':
+        return False, frozenset()
+    listed = {
+        w['path'] for w in (doc.get('windows') or ())
+        if isinstance(w, dict) and isinstance(w.get('path'), str) and w['path']
+        and '/' not in w['path'] and '\\' not in w['path'] and not w['path'].startswith('.')
+        and w['path'].lower().endswith(_LD_EXTS) and not _is_ld_excluded_filename(w['path'])
+    }
+    return True, frozenset(listed)
+
+
+def _classify_logit_dump_file(
+    file_path: Path,
+    work_data_root: Path,
+    *,
+    rows_cache: dict[Path, tuple[bool, frozenset[str]]],
+) -> str | None:
+    """Strict allowlist for raw binary logit dumps (never tokens.bin, hessian.bin, unlisted rows, receipts)."""
+    fname = file_path.name
+    if not fname or fname.startswith('.') or _is_ld_excluded_filename(fname):
+        return None
+    try:
+        parts = file_path.relative_to(work_data_root).parts
+    except ValueError:
+        return None
+    if len(parts) < 2 or parts[0] in WORK_DATA_PROTECTED_TOP_DIRS or any(not p or p.startswith('.') for p in parts):
+        return None
+    if _LD_FILENAME_RE.fullmatch(fname):
+        return 'logit_filename'
+    parent_dir = file_path.parent
+    if parent_dir not in rows_cache:
+        rows_cache[parent_dir] = _read_fidelity_rows_schema(parent_dir)
+    is_fid_rows, listed_bins = rows_cache[parent_dir]
+    if is_fid_rows and fname in listed_bins:
+        return 'fidelity_rows_schema'
+    sub_dirs = parts[len(_ld_run_root_parts(parts)):-1]
+    if any(p.lower() in _LD_DUMP_DIRS for p in sub_dirs) and _LD_DUMP_DIR_RE.fullmatch(fname):
+        return 'dump_dir_activation_bin'
+    return None
+
+
+def _open_dir_chain_nofollow(base_dir: Path, rel_parts: tuple[str, ...], root_dev: int) -> tuple[int | None, str]:
+    try:
+        cur_fd = os.open(base_dir, _ROOT_OPEN_FLAGS)
+    except OSError as err:
+        return None, f'cannot_open_base_dir:{err.errno or type(err).__name__}'
+    try:
+        if os.fstat(cur_fd).st_dev != root_dev:
+            os.close(cur_fd)
+            return None, 'crosses_filesystem_mount'
+        for part in rel_parts:
+            try:
+                nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return None, 'not_found'
+            except OSError as err:
+                os.close(cur_fd)
+                if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return None, f'symlink_or_not_dir:{err.errno}'
+                if err.errno in (errno.EACCES, errno.EPERM):
+                    return None, f'unreadable_run_dir:{err.errno}'
+                return None, f'open_dir_error:{err.errno or type(err).__name__}'
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if os.fstat(cur_fd).st_dev != root_dev:
+                os.close(cur_fd)
+                return None, 'crosses_filesystem_mount'
+        return cur_fd, ''
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_bounded_text(path: Path, max_bytes: int = _LD_NOTE_MAX) -> tuple[str | None, str]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC)
+    except FileNotFoundError:
+        return None, 'missing'
+    except OSError as err:
+        return None, f'unreadable:{err.errno or type(err).__name__}'
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, 'non_regular'
+        chunks: list[bytes] = []
+        rem = max_bytes
+        while rem > 0:
+            c = os.read(fd, min(16384, rem))
+            if not c:
+                break
+            chunks.append(c)
+            rem -= len(c)
+        return b''.join(chunks).decode('utf-8', errors='replace'), 'ok'
+    except OSError as err:
+        return None, f'read_error:{err.errno or type(err).__name__}'
+    finally:
+        os.close(fd)
+
+
+def _extract_work_data_prefixes(text: str, work_data_dir: Path, *, workdir: str = '') -> set[str]:
+    """Extract work/data-relative prefixes; stops before dynamic shell/Python syntax to protect ancestors."""
+    prefixes: set[str] = set()
+    if not text:
+        return prefixes
+    real_wd = real(work_data_dir)
+
+    def _add_tail(raw_tail: str | None) -> None:
+        tail = (raw_tail or '').strip().lstrip('/')
+        if not tail:
+            prefixes.add('')
+            return
+        clean: list[str] = []
+        for seg in tail.split('/'):
+            if not seg or seg == '.':
+                continue
+            if seg == '..':
+                if clean:
+                    clean.pop()
+                break
+            if any(ch in _LD_DYNAMIC_CHARS for ch in seg):
+                break
+            clean.append(seg)
+        prefixes.add('/'.join(clean))
+
+    for base in dict.fromkeys((str(work_data_dir).rstrip('/'), str(real_wd).rstrip('/'))):
+        start, blen = 0, len(base)
+        while blen:
+            idx = text.find(base, start)
+            if idx < 0:
+                break
+            after = idx + blen
+            if after >= len(text) or text[after] in ' \t\r\n"\'`;|&)>':
+                prefixes.add('')
+            elif text[after] == '/':
+                end = after + 1
+                while end < len(text) and text[end] not in ' \t\r\n"\'`;|&)>':
+                    end += 1
+                _add_tail(text[after + 1:end])
+            start = idx + 1
+
+    for m in _LD_WORK_DATA_REF_RE.finditer(text):
+        _add_tail(m.group(1))
+    for m in _LD_DATE_PREFIX_RE.finditer(text):
+        _add_tail(f'{m.group(1)}/{m.group(2)}' if m.group(2) else m.group(1))
+
+    # Resolve any referenced local path / symlink that points inside work_data_dir.
+    wd_base = Path(workdir) if workdir and workdir.startswith('/') else None
+    cands: list[str] = []
+    for m in _LD_ABS_PATH_RE.finditer(text):
+        c = m.group(1).rstrip('.,;:')
+        if c not in cands and not any(ch in _LD_DYNAMIC_CHARS for ch in c):
+            cands.append(c)
+    if wd_base is not None:
+        for m in re.finditer(r'(?:^|[\s"\'`=:(,;])(\.?/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)', text):
+            rt = m.group(1)
+            if not rt.startswith('/') and len(rt) >= 2:
+                c = str(wd_base / rt)
+                if c not in cands:
+                    cands.append(c)
+    for c in cands[:256]:
+        try:
+            if os.path.lexists(c):
+                res = real(Path(c))
+                if inside(res, real_wd):
+                    prefixes.add('' if res == real_wd else res.relative_to(real_wd).as_posix())
+        except (OSError, ValueError):
+            continue
+    return prefixes
+
+
+def _extract_primary_job_script(command: str, workdir: str) -> Path | None:
+    if not command or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == '--' or _ENV_ASSIGN_TOKEN_RE.match(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base in ('nohup', 'setsid', 'time', 'command', 'exec'):
+            i += 1
+            continue
+        if base in _LD_WRAPPER_ARG_FLAGS:
+            fargs = _LD_WRAPPER_ARG_FLAGS[base]
+            i += 1
+            while i < len(tokens):
+                t = tokens[i]
+                if t == '--':
+                    i += 1
+                    break
+                if t in fargs:
+                    i += 2
+                elif t.startswith('-') or (base == 'env' and _ENV_ASSIGN_TOKEN_RE.match(t)):
+                    i += 1
+                elif base == 'timeout':
+                    i += 1
+                    break
+                else:
+                    break
+            continue
+        break
+    if i >= len(tokens):
+        return None
+    exe, base = tokens[i], os.path.basename(tokens[i])
+    script_tok: str | None = None
+    if _SHELL_INTERP_RE.fullmatch(base):
+        j = i + 1
+        while j < len(tokens):
+            t = tokens[j]
+            if t == '--':
+                script_tok = tokens[j + 1] if j + 1 < len(tokens) else None
+                break
+            if t.startswith('-'):
+                if 'c' in t.lstrip('-') or t == '-s':
+                    return None
+                j += 1
+            else:
+                script_tok = t
+                break
+    elif _PYTHON_INTERP_RE.fullmatch(base):
+        j = i + 1
+        while j < len(tokens):
+            t = tokens[j]
+            if t in ('-c', '-m', '-'):
+                return None
+            if t in ('-W', '-X'):
+                j += 2
+            elif t.startswith('-'):
+                j += 1
+            else:
+                script_tok = t
+                break
+    elif exe.startswith(('/', './', '../')) or ('/' in exe and exe.endswith(_JOB_SCRIPT_EXTENSIONS)):
+        script_tok = exe
+    if not script_tok or any(ch in _LD_DYNAMIC_CHARS for ch in script_tok):
+        return None
+    if script_tok.startswith('/'):
+        cand = Path(os.path.normpath(script_tok))
+    elif workdir and workdir.startswith('/'):
+        cand = Path(os.path.normpath(os.path.join(workdir, script_tok)))
+    else:
+        return None
+    if _is_container_internal_path(cand) or cand.as_posix().startswith(('/usr/', '/bin/', '/sbin/', '/home/linuxbrew/')):
+        return None
+    return cand
+
+
+def _scan_running_jobs_for_work_data(
+    active_jobs: list[dict],
+    active_leases: list[dict],
+    work_data_dir: Path,
+    coordinator_host: str,
+) -> tuple[list[tuple[str, str | None, str]], list[str]]:
+    job_refs: list[tuple[str, str | None, str]] = []
+    host_errors: list[str] = []
+    local_hosts = {'', 'local', coordinator_host}
+    real_wd = real(work_data_dir)
+
+    def _inspect(label: str, text: str, workdir: str, *, scan_lists: bool) -> None:
+        if not text:
+            return
+        job_refs.append((label, None, text))
+        for pref in _extract_work_data_prefixes(text, real_wd, workdir=workdir):
+            job_refs.append((label, pref, ''))
+        if not scan_lists:
+            return
+        for m in _LD_DATA_FILE_RE.finditer(text):
+            ref = m.group(1)
+            if any(ch in _LD_DYNAMIC_CHARS for ch in ref):
+                continue
+            p = Path(os.path.normpath(ref if ref.startswith('/') else os.path.join(workdir, ref))) if (ref.startswith('/') or workdir.startswith('/')) else None
+            if p is None or _is_container_internal_path(p) or not os.path.lexists(p):
+                continue
+            try:
+                rp = real(p)
+                st = os.stat(rp)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _LD_NOTE_MAX:
+                    continue
+                content, rstatus = _read_bounded_text(rp, _LD_NOTE_MAX)
+                if rstatus == 'ok' and content:
+                    job_refs.append((f'{label}:list({rp.name})', None, content))
+                    for pref in _extract_work_data_prefixes(content, real_wd, workdir=str(rp.parent)):
+                        job_refs.append((f'{label}:list({rp.name})', pref, ''))
+                elif rstatus.startswith('unreadable:'):
+                    host_errors.append(f'active_job_data_list_unreadable:{label}:{rp}')
+            except OSError:
+                continue
+
+    for j in active_jobs:
+        label = f'active_job:#{j["id"]}({j["name"]})'
+        jwd, jcmd, is_local = j['workdir'], j['command'], j['host'] in local_hosts
+        if jwd.startswith('/'):
+            try:
+                rwd = real(Path(jwd))
+                if inside(rwd, real_wd):
+                    job_refs.append((label, '' if rwd == real_wd else rwd.relative_to(real_wd).as_posix(), ''))
+            except (OSError, ValueError):
+                pass
+        _inspect(label, f'{j["name"]}\n{jwd}\n{jcmd}', jwd, scan_lists=is_local)
+        if not is_local:
+            continue
+        sp = _extract_primary_job_script(jcmd, jwd)
+        if sp is None:
+            continue
+        queue: list[tuple[Path, int]] = [(sp, 0)]
+        seen_scripts: set[Path] = set()
+        while queue and len(seen_scripts) < 16:
+            cur_sp, hop = queue.pop(0)
+            if cur_sp in seen_scripts:
+                continue
+            seen_scripts.add(cur_sp)
+            text, status, detail, _ino = _read_bounded_regular_script(cur_sp, _JOB_SCRIPT_MAX_BYTES)
+            if status == 'unreadable' and os.path.islink(cur_sp):
+                try:
+                    text, status, detail, _ino = _read_bounded_regular_script(real(cur_sp), _JOB_SCRIPT_MAX_BYTES)
+                except OSError as err:
+                    status, detail = 'unreadable', str(err)
+            if status != 'ok':
+                host_errors.append(f'active_job_script_unreadable:{label}:{status}:{detail}')
+                continue
+            _inspect(label, text, str(cur_sp.parent), scan_lists=True)
+            if hop < 2:
+                for sm in _SCRIPT_REF_TOKEN_RE.finditer(text):
+                    sref = sm.group(1)
+                    if any(ch in _LD_DYNAMIC_CHARS for ch in sref):
+                        continue
+                    sp2 = Path(os.path.normpath(sref if sref.startswith('/') else os.path.join(str(cur_sp.parent), sref)))
+                    if _is_container_internal_path(sp2) or sp2.as_posix().startswith(('/usr/', '/bin/', '/sbin/')):
+                        continue
+                    if os.path.lexists(sp2) and sp2 not in seen_scripts:
+                        queue.append((sp2, hop + 1))
+
+    for ls in active_leases:
+        _inspect(f'active_resource_lease:#{ls["seq"]}', f'{ls["task"]}\n{ls["resources_json"]}\n{ls["command"]}', '', scan_lists=False)
+    return job_refs, host_errors
+
+
+def load_logit_dump_evidence(
+    db_path: Path,
+    approved_runs: list[str],
+    work_data_dir: Path,
+    *,
+    coordinator_host: str = 'raptor',
+    extra_assoc_ids_by_run: dict[str, set[int]] | None = None,
+) -> dict:
+    """Read-only SQLite evidence loader used EXCLUSIVELY by ``--class logit-dumps``.
+
+    Verifies all 8 evidence tables (items, item_comments, artifacts, jobs, messages,
+    operator_asks, reviews, resource_tickets) and required columns exist and are readable;
+    fails closed (``LivenessError``) on any missing table/column or SQLite error.
+    """
+    if not db_path.is_file():
+        raise LivenessError(f'PeerSwarm SQLite DB not found for --class logit-dumps: {db_path}')
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5.0)
+    except sqlite3.Error as err:
+        raise LivenessError(f'cannot open PeerSwarm SQLite DB read-only ({db_path}): {err}') from err
+    try:
+        try:
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        except sqlite3.Error as err:
+            raise LivenessError(f'cannot enumerate PeerSwarm DB tables ({db_path}): {err}') from err
+        missing_t = [t for t in _LD_REQUIRED_SCHEMA if t not in tables]
+        if missing_t:
+            raise LivenessError(f'PeerSwarm DB missing required table(s) for logit-dumps: {", ".join(missing_t)}')
+        missing_c: list[str] = []
+        table_cols: dict[str, set[str]] = {}
+        for tbl, req in _LD_REQUIRED_SCHEMA.items():
+            try:
+                cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info({tbl})').fetchall()}
+            except sqlite3.Error as err:
+                raise LivenessError(f'failed inspecting columns of {tbl}: {err}') from err
+            table_cols[tbl] = cols
+            missing_c.extend(f'{tbl}.{c}' for c in req if c not in cols)
+        if missing_c:
+            raise LivenessError(f'PeerSwarm DB missing required column(s) for logit-dumps: {", ".join(missing_c)}')
+
+        def _query(sql: str, label: str) -> list[tuple]:
+            try:
+                return conn.execute(sql).fetchall()
+            except sqlite3.Error as err:
+                raise LivenessError(f'failed querying {label}: {err}') from err
+
+        def _pid(v) -> int | None:
+            if v is None or isinstance(v, bool):
+                return None
+            try:
+                iv = int(v)
+                return iv if iv > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        run_keys = {rel: _build_approved_run_keys(rel, work_data_dir) for rel in approved_runs}
+        reasons_by_run: dict[str, list[str]] = {rel: [] for rel in approved_runs}
+        assoc_ids: dict[str, set[int]] = {
+            rel: set((extra_assoc_ids_by_run or {}).get(rel) or ()) for rel in approved_runs
+        }
+        open_item_data_dirs: set[str] = set()
+
+        def _add(rel: str, r: str) -> None:
+            if r not in reasons_by_run[rel]:
+                reasons_by_run[rel].append(r)
+
+        # Collect unified evidence rows across all 8 tables: (item_id, is_active, active_label, keep_label, text).
+        open_item_ids: set[int] = set()
+        closed_item_ids: set[int] = set()
+        all_item_ids: set[int] = set()
+        records: list[tuple[int | None, bool, str, str, str]] = []
+
+        for iid_r, st_r, title, body, wp, br in _query('SELECT id, status, title, body, worktree_path, branch FROM items', 'items'):
+            iid = _pid(iid_r)
+            if iid is None:
+                continue
+            all_item_ids.add(iid)
+            is_open = str(st_r or '').strip().lower() not in _LD_CLOSED_ITEMS
+            (open_item_ids if is_open else closed_item_ids).add(iid)
+            blob = '\n'.join(str(x or '') for x in (title, body, wp, br))
+            if is_open and ('work/data' in blob or '/20' in blob):
+                open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, work_data_dir) if p)
+            records.append((iid, is_open, f'active_open_item:#{iid}', f'keep_directive_in_item:#{iid}', blob))
+
+        for rel, keys in run_keys.items():
+            assoc_ids[rel].update(_ld_run_name_item_ids(keys.run_name, all_item_ids))
+
+        for c_iid_r, c_body in _query('SELECT item_id, body FROM item_comments', 'item_comments'):
+            ciid = _pid(c_iid_r)
+            blob = str(c_body or '')
+            is_open = not (ciid is not None and ciid in closed_item_ids)
+            if is_open and ('work/data' in blob or '/20' in blob):
+                open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, work_data_dir) if p)
+            records.append((ciid, is_open, f'active_open_item_comment:#{ciid}', f'keep_directive_in_comment:#{ciid}', blob))
+
+        for a_iid_r, a_rel, a_desc, a_title in _query('SELECT item_id, rel_path, description, title FROM artifacts', 'artifacts'):
+            aiid = _pid(a_iid_r)
+            blob = '\n'.join(str(x or '') for x in (a_rel, a_desc, a_title))
+            is_open = not (aiid is not None and aiid in closed_item_ids)
+            if is_open and ('work/data' in blob or '/20' in blob):
+                open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, work_data_dir) if p)
+            records.append((aiid, is_open, f'active_artifact_ref:item=#{aiid}', 'keep_directive_in_artifact', blob))
+
+        for rid_r, rst, rart, rbr, riid_r, rsum, rrep in _query(
+            'SELECT id, status, artifact_path, branch, item_id, summary, report_path FROM reviews', 'reviews'
+        ):
+            rid, riid = _pid(rid_r) or 0, _pid(riid_r)
+            # Ignore stale reviews attached to closed items (matches peerswarm/src/gc.rs #1016); still checked for KEEP.
+            is_open = (
+                str(rst or '').strip().lower() not in _LD_CLOSED_REVIEWS
+                and not (riid is not None and riid in closed_item_ids)
+            )
+            blob = '\n'.join(str(x or '') for x in (rart, rbr, rsum, rrep))
+            records.append((riid, is_open, f'active_review:#{rid}', f'keep_directive_in_review:#{rid}', blob))
+
+        has_ans = 'answer' in table_cols['operator_asks']
+        ask_sql = 'SELECT status, subject, body, artifact_path, item_id' + (', answer' if has_ans else '') + ' FROM operator_asks'
+        for arow in _query(ask_sql, 'operator_asks'):
+            is_open = str(arow[0] or '').strip().lower() not in _LD_CLOSED_ASKS
+            aiid = _pid(arow[4])
+            blob = '\n'.join(str(x or '') for x in (arow[1], arow[2], arow[3], arow[5] if has_ans else ''))
+            records.append((aiid, is_open, 'active_operator_ask', 'keep_directive_in_operator_ask', blob))
+
+        for m_ack, m_subj, m_body, m_art, _mk, m_iid_r in _query(
+            'SELECT acked_at, subject, body, artifact_path, kind, item_id FROM messages', 'messages'
+        ):
+            miid = _pid(m_iid_r)
+            is_open = not (m_ack is not None and str(m_ack).strip())
+            blob = '\n'.join(str(x or '') for x in (m_subj, m_body, m_art))
+            records.append((miid, is_open, 'unacked_message', 'keep_directive_in_message', blob))
+
+        active_jobs: list[dict] = []
+        for jid_r, jn, jh, jwd, jlk, jcmd, jst, jiid_r in _query(
+            'SELECT id, name, host, workdir, locks_json, command, status, item_id FROM jobs', 'jobs'
+        ):
+            jid, jiid = _pid(jid_r) or 0, _pid(jiid_r)
+            st_low = str(jst or '').strip().lower()
+            is_active = st_low in _LD_ACTIVE_JOBS
+            blob = '\n'.join(str(x or '') for x in (jn, jwd, jcmd))
+            if is_active:
+                active_jobs.append({
+                    'id': jid, 'name': str(jn or ''), 'host': str(jh or 'local').strip(),
+                    'workdir': str(jwd or '').strip(), 'locks_json': str(jlk or '[]'),
+                    'command': str(jcmd or ''), 'status': st_low, 'item_id': jiid,
+                })
+            records.append((jiid, is_active, f'active_job:#{jid}', '', blob))
+
+        active_leases: list[dict] = []
+        for lseq_r, lst, lres, lcmd, ltask, ljid_r in _query(
+            'SELECT seq, state, resources_json, command, task, job_id FROM resource_tickets', 'resource_tickets'
+        ):
+            lseq = _pid(lseq_r) or 0
+            st_low = str(lst or '').strip().lower()
+            if st_low not in _LD_ACTIVE_LEASES:
+                continue
+            active_leases.append({
+                'seq': lseq, 'state': st_low, 'resources_json': str(lres or '[]'),
+                'command': str(lcmd or ''), 'task': str(ltask or ''), 'job_id': _pid(ljid_r),
+            })
+            records.append((None, True, f'active_resource_lease:#{lseq}', '', f'{ltask or ""}\n{lres or ""}\n{lcmd or ""}'))
+
+        # Pass 1: direct run mentions (also discovers associated item IDs).
+        for rec_iid, is_active, act_lbl, keep_lbl, blob in records:
+            if not blob or not blob.strip():
+                continue
+            for rel, keys in run_keys.items():
+                if _ld_mentions_run(blob, keys):
+                    if rec_iid is not None:
+                        assoc_ids[rel].add(rec_iid)
+                    if is_active:
+                        _add(rel, act_lbl)
+                    elif keep_lbl:
+                        kh = _ld_keep_directive(blob)
+                        if kh:
+                            _add(rel, f'{keep_lbl}:{kh}')
+
+        # Pass 2: associated item ID checks (open/reopened item, #id / "item id" refs, any-state KEEP on assoc item).
+        for rel, aids in assoc_ids.items():
+            if not aids:
+                continue
+            for aid in sorted(aids):
+                if aid in open_item_ids:
+                    _add(rel, f'associated_item_open:#{aid}')
+            for rec_iid, is_active, act_lbl, keep_lbl, blob in records:
+                if is_active:
+                    if rec_iid in aids and not act_lbl.startswith('active_open_item'):
+                        _add(rel, f'{act_lbl}:item=#{rec_iid}')
+                    hit = _ld_mentions_item_id(blob, aids)
+                    if hit is not None:
+                        _add(rel, f'{act_lbl}_ref_id:#{hit}')
+                elif keep_lbl and rec_iid in aids:
+                    kh = _ld_keep_directive(blob)
+                    if kh:
+                        _add(rel, f'{keep_lbl}:{kh}')
+
+        job_refs, job_host_errors = _scan_running_jobs_for_work_data(
+            active_jobs, active_leases, work_data_dir, coordinator_host,
+        )
+        return {
+            'run_keys': run_keys, 'reasons_by_run': reasons_by_run, 'assoc_ids_by_run': assoc_ids,
+            'open_item_data_dirs': sorted(open_item_data_dirs), 'job_refs': job_refs,
+            'job_host_errors': job_host_errors,
+        }
+    finally:
+        conn.close()
+
+
+def _scan_docs_for_runs(repo_root: Path | None, run_keys: dict[str, _ApprovedRunKeys]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    if repo_root is None or not _is_real_dir(repo_root / 'docs'):
+        return out
+    real_docs = real(repo_root / 'docs')
+    for cur_root, dirnames, filenames in os.walk(real_docs, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        for fn in filenames:
+            if not fn.lower().endswith(('.md', '.txt', '.json', '.yaml', '.yml', '.toml', '.rst')):
+                continue
+            p = Path(cur_root) / fn
+            text, st = _read_bounded_text(p, _JOB_SCRIPT_MAX_BYTES)
+            if st != 'ok' or not text:
+                continue
+            rel_doc = f'referenced_in_docs:docs/{p.relative_to(real_docs).as_posix()}'
+            for rel, keys in run_keys.items():
+                if _ld_mentions_run(text, keys) and rel_doc not in out[rel]:
+                    out[rel].append(rel_doc)
+    return out
+
+
+def _scan_work_data_symlinks_and_manifests(
+    work_data_dir: Path,
+    root_dev: int,
+    run_keys: dict[str, _ApprovedRunKeys],
+    open_item_data_dirs: list[str],
+) -> tuple[list[tuple[str, Path]], dict[str, list[str]], list[str]]:
+    symlinks: list[tuple[str, Path]] = []
+    manifests: dict[str, list[str]] = {rel: [] for rel in run_keys}
+    host_errors: list[str] = []
+    real_wd = real(work_data_dir)
+    visited = 0
+    stack: list[tuple[Path, int]] = [(real_wd, 0)]
+    while stack:
+        cur_dir, depth = stack.pop()
+        if depth >= _LD_SYMLINK_MAX_DEPTH:
+            continue
+        try:
+            with os.scandir(cur_dir) as it:
+                for e in it:
+                    visited += 1
+                    if visited > _LD_SYMLINK_MAX_ENTRIES:
+                        host_errors.append('symlink_scan_incomplete:entry_cap_exceeded')
+                        return symlinks, manifests, host_errors
+                    try:
+                        if e.is_symlink():
+                            res = real(Path(e.path))
+                            if inside(res, real_wd):
+                                symlinks.append((Path(e.path).relative_to(real_wd).as_posix(), res))
+                        elif e.is_dir(follow_symlinks=False) and e.name not in _LD_SYMLINK_SKIP_DIRS and not e.name.startswith('.'):
+                            if e.stat(follow_symlinks=False).st_dev == root_dev:
+                                stack.append((Path(e.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            if cur_dir == real_wd:
+                host_errors.append('symlink_scan_incomplete:work_data_unreadable')
+                return symlinks, manifests, host_errors
+
+    approved_set = set(run_keys)
+    for open_rel in open_item_data_dirs:
+        if not open_rel or open_rel in approved_set:
+            continue
+        cand_open = real_wd / open_rel
+        if cand_open.is_file() and not cand_open.is_symlink():
+            txt, st = _read_bounded_text(cand_open, _LD_NOTE_MAX)
+            if st == 'ok' and txt:
+                mref = f'open_item_manifest_ref:{open_rel}'
+                for rel, keys in run_keys.items():
+                    if _ld_mentions_run(txt, keys) and mref not in manifests[rel]:
+                        manifests[rel].append(mref)
+            cand_open = cand_open.parent
+        if not _is_real_dir(cand_open):
+            continue
+        rodir = real(cand_open)
+        if not inside(rodir, real_wd) or rodir == real_wd:
+            continue
+        ostack, ocount = [(rodir, 0)], 0
+        while ostack and ocount < 4096:
+            cdir, odepth = ostack.pop()
+            if odepth > 4:
+                continue
+            try:
+                with os.scandir(cdir) as it:
+                    for e in it:
+                        ocount += 1
+                        if ocount > 4096:
+                            break
+                        try:
+                            if e.is_symlink():
+                                res = real(Path(e.path))
+                                if inside(res, real_wd):
+                                    pair = (Path(e.path).relative_to(real_wd).as_posix(), res)
+                                    if pair not in symlinks:
+                                        symlinks.append(pair)
+                            elif e.is_dir(follow_symlinks=False) and e.name not in _LD_SYMLINK_SKIP_DIRS and not e.name.startswith('.'):
+                                ostack.append((Path(e.path), odepth + 1))
+                            elif e.name.lower().endswith(('.json', '.txt', '.md', '.yaml', '.yml', '.toml')) or e.name.lower() == 'readme':
+                                txt, st = _read_bounded_text(Path(e.path), _LD_NOTE_MAX)
+                                if st == 'ok' and txt:
+                                    mref = f'open_item_manifest_ref:{Path(e.path).relative_to(real_wd).as_posix()}'
+                                    for rel, keys in run_keys.items():
+                                        if _ld_mentions_run(txt, keys) and mref not in manifests[rel]:
+                                            manifests[rel].append(mref)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return symlinks, manifests, host_errors
+
+
+def _scan_approved_run_local_state(
+    work_data_dir: Path,
+    root_dev: int,
+    approved_rel: str,
+    *,
+    ignore_dir_paths: set[Path] | frozenset[Path] = frozenset(),
+) -> dict:
+    """Scan run ancestors + approved dir via O_DIRECTORY|O_NOFOLLOW for KEEP markers, notes, item_id, and age."""
+    real_wd = real(work_data_dir)
+    parts = tuple(approved_rel.split('/'))
+    root_parts = _ld_run_root_parts(parts)
+    markers: dict[Path, list[str]] = {}
+    notes: dict[Path, list[str]] = {}
+    manifest_iids: set[int] = set()
+    files: list[tuple[Path, os.stat_result]] = []
+    newest_ts = 0.0
+    unreadable_err = ''
+    open_err = ''
+
+    def _inspect_entry(dpath: Path, name: str, st_e: os.stat_result) -> None:
+        low = name.lower()
+        rel_e = (dpath / name).relative_to(real_wd).as_posix()
+        if low == '.keep' or low.startswith('keep'):
+            markers.setdefault(dpath, []).append(f'keep_marker_file:{rel_e}')
+        if stat.S_ISREG(st_e.st_mode) and not stat.S_ISLNK(st_e.st_mode):
+            if low.endswith(('.txt', '.md', '.json')) or low == 'readme':
+                txt, status = _read_bounded_text(dpath / name, _LD_NOTE_MAX)
+                if status == 'ok' and txt:
+                    kh = _ld_keep_directive(txt)
+                    if kh:
+                        notes.setdefault(dpath, []).append(f'keep_note_in_run_dir:{rel_e}:{kh}')
+                    if low.endswith('.json') and '"item_id"' in txt:
+                        manifest_iids.update(int(m.group(1)) for m in re.finditer(r'"item_id"\s*:\s*([1-9][0-9]{0,6})', txt))
+                elif status.startswith(('unreadable:', 'read_error:')):
+                    notes.setdefault(dpath, []).append(f'unreadable_run_note:{rel_e}')
+
+    for depth_idx in range(len(root_parts), len(parts)):
+        anc_parts = parts[:depth_idx]
+        afd, aerr = _open_dir_chain_nofollow(real_wd, anc_parts, root_dev)
+        if afd is None:
+            if aerr == 'not_found':
+                return {'missing': True, 'open_err': aerr, 'unreadable_err': '', 'markers': {}, 'notes': {}, 'manifest_iids': set(), 'files': [], 'newest_ts': 0.0}
+            open_err = aerr
+            unreadable_err = aerr if aerr.startswith('unreadable_run_dir') else f'unreadable_run_dir:{aerr}'
+            break
+        try:
+            anc_path = real_wd.joinpath(*anc_parts)
+            for name in os.listdir(afd):
+                try:
+                    st_e = os.lstat(name, dir_fd=afd)
+                except OSError:
+                    continue
+                if st_e.st_dev == root_dev:
+                    _inspect_entry(anc_path, name, st_e)
+        except OSError as err:
+            unreadable_err = f'unreadable_run_dir:listdir_failed:{err.errno or type(err).__name__}'
+        finally:
+            os.close(afd)
+
+    app_fd, err = _open_dir_chain_nofollow(real_wd, parts, root_dev)
+    if app_fd is None:
+        return {
+            'missing': (err == 'not_found'), 'open_err': open_err or err,
+            'unreadable_err': '' if err == 'not_found' else (err if err.startswith('unreadable_run_dir') else f'unreadable_run_dir:{err}'),
+            'markers': markers, 'notes': notes, 'manifest_iids': manifest_iids, 'files': [],
+            'newest_ts': 0.0 if err == 'not_found' else float('inf'),
+        }
+
+    approved_path = real_wd.joinpath(*parts)
+    try:
+        res_app = real(approved_path)
+        if not inside(res_app, real_wd) or res_app == real_wd:
+            os.close(app_fd)
+            return {'missing': False, 'open_err': 'symlink_or_not_dir:escapes', 'unreadable_err': 'approved_run_escapes_work_data', 'markers': markers, 'notes': notes, 'manifest_iids': manifest_iids, 'files': [], 'newest_ts': float('inf')}
+    except OSError as err:
+        os.close(app_fd)
+        return {'missing': False, 'open_err': str(err), 'unreadable_err': f'unreadable_run_dir:{err}', 'markers': markers, 'notes': notes, 'manifest_iids': manifest_iids, 'files': [], 'newest_ts': float('inf')}
+
+    stack: list[tuple[int, Path, int]] = [(app_fd, approved_path, 0)]
+    visited = 0
+    try:
+        while stack:
+            cur_fd, cur_path, depth = stack.pop()
+            try:
+                cst = os.fstat(cur_fd)
+                if cur_path not in ignore_dir_paths:
+                    newest_ts = max(newest_ts, cst.st_mtime, cst.st_ctime)
+                try:
+                    names = sorted(os.listdir(cur_fd))
+                except OSError as err:
+                    unreadable_err, newest_ts = f'unreadable_run_dir:listdir_failed:{err.errno or type(err).__name__}', float('inf')
+                    continue
+                for name in names:
+                    visited += 1
+                    if visited > _LD_SCAN_MAX_ENTRIES:
+                        unreadable_err, newest_ts = 'unreadable_run_dir:entry_cap_exceeded', float('inf')
+                        break
+                    try:
+                        st_e = os.lstat(name, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as err:
+                        unreadable_err, newest_ts = f'unreadable_run_dir:lstat_failed:{err.errno or type(err).__name__}', float('inf')
+                        continue
+                    if st_e.st_dev != root_dev or stat.S_ISLNK(st_e.st_mode):
+                        continue
+                    child_path, is_dir = cur_path / name, stat.S_ISDIR(st_e.st_mode)
+                    if not (is_dir and child_path in ignore_dir_paths):
+                        newest_ts = max(newest_ts, st_e.st_mtime, st_e.st_ctime)
+                    _inspect_entry(cur_path, name, st_e)
+                    if is_dir:
+                        if name == '.git' or name.startswith('.'):
+                            continue
+                        if depth >= _LD_SCAN_MAX_DEPTH:
+                            unreadable_err, newest_ts = 'unreadable_run_dir:depth_cap_exceeded', float('inf')
+                            continue
+                        try:
+                            cfd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as err:
+                            unreadable_err, newest_ts = f'unreadable_run_dir:subdir_open_failed:{err.errno or type(err).__name__}', float('inf')
+                            continue
+                        try:
+                            if os.fstat(cfd).st_dev != root_dev:
+                                os.close(cfd)
+                                continue
+                        except OSError as err:
+                            os.close(cfd)
+                            unreadable_err, newest_ts = f'unreadable_run_dir:subdir_fstat_failed:{err.errno or type(err).__name__}', float('inf')
+                            continue
+                        stack.append((cfd, child_path, depth + 1))
+                    elif stat.S_ISREG(st_e.st_mode) and not name.startswith('.'):
+                        files.append((child_path, st_e))
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+    return {
+        'missing': False, 'open_err': open_err, 'unreadable_err': unreadable_err,
+        'markers': markers, 'notes': notes, 'manifest_iids': manifest_iids, 'files': files, 'newest_ts': newest_ts,
+    }
+
+
+@dataclass
+class _LogitDumpContext:
+    work_data_dir: Path
+    root_dev: int
+    evidence: dict
+    docs_reasons: dict[str, list[str]]
+    symlinks: list[tuple[str, Path]]
+    manifests: dict[str, list[str]]
+    run_local: dict[str, dict]
+    pins: list[PinEntry]
+    surviving_mounts: list[tuple[Path, str, bool]]
+    busy_paths: dict[Path, set[int]] | list[Path]
+    held_inodes: set[int]
+    active_refs: list[dict]
+    host_blocks: list[str]
+    rows_cache: dict[Path, tuple[bool, frozenset[str]]]
+    refreshed_mono: float
+
+
+def _build_logit_dump_context(
+    *,
+    work_data_dir: Path,
+    root_dev: int,
+    db_path: Path,
+    approved_runs: list[str],
+    repo_root: Path | None,
+    coordinator_host: str,
+    cache_root: Path,
+    now_dt: dt.datetime,
+    coordinator_pins: list[dict],
+    docker_bin: str,
+    require_docker: bool,
+    extra_active_refs: list[dict],
+    ignore_dir_paths: set[Path] | frozenset[Path] = frozenset(),
+    fail_closed_unreadable_procs: bool = False,
+) -> _LogitDumpContext:
+    real_wd = real(work_data_dir)
+    pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+    _, containers, docker_err = _inspect_containers(docker_bin=docker_bin, require_docker=require_docker)
+    if containers is None:
+        raise LivenessError(f'docker_unavailable: {docker_err}')
+    surviving_mounts = [(src, c.name, _container_is_active(c)) for c in containers for src, _dst in c.mounts]
+
+    if _process_paths is _DEFAULT_PROCESS_PATHS:
+        busy_paths, _partial, unknown_procs = _scan_processes_detailed(cache_root, ignore_self_pid=True, extra_roots=(real_wd,))
+    else:
+        busy_paths, _partial = _process_paths(cache_root, ignore_self_pid=True)
+        unknown_procs = []
+    if fail_closed_unreadable_procs and unknown_procs:
+        raise LivenessError('unreadable_user_processes_fail_closed: ' + ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_procs[:6]))
+
+    run_local = {rel: _scan_approved_run_local_state(real_wd, root_dev, rel, ignore_dir_paths=ignore_dir_paths) for rel in approved_runs}
+    extra_assoc = {rel: set(st.get('manifest_iids') or ()) for rel, st in run_local.items() if st.get('manifest_iids')}
+    evidence = load_logit_dump_evidence(
+        db_path, approved_runs, real_wd, coordinator_host=coordinator_host, extra_assoc_ids_by_run=extra_assoc,
+    )
+    run_keys = evidence['run_keys']
+    docs_reasons = _scan_docs_for_runs(repo_root, run_keys)
+    symlinks, manifests, sym_errs = _scan_work_data_symlinks_and_manifests(real_wd, root_dev, run_keys, evidence['open_item_data_dirs'])
+    host_blocks: list[str] = []
+    if unknown_procs:
+        host_blocks.append('unreadable_user_procs:' + ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_procs[:4]))
+    host_blocks.extend(evidence['job_host_errors'])
+    host_blocks.extend(sym_errs)
+    combined_refs = list(extra_active_refs) + scan_live_driver_refs() + _extract_container_broad_mount_refs(containers, cache_root, extra_roots=(real_wd,))
+    return _LogitDumpContext(
+        work_data_dir=real_wd, root_dev=root_dev, evidence=evidence, docs_reasons=docs_reasons,
+        symlinks=symlinks, manifests=manifests, run_local=run_local, pins=pins,
+        surviving_mounts=surviving_mounts, busy_paths=busy_paths, held_inodes=held_lock_inodes(),
+        active_refs=combined_refs, host_blocks=list(dict.fromkeys(host_blocks)),
+        rows_cache={}, refreshed_mono=time.monotonic(),
+    )
+
+
+def logit_dump_reasons_to_keep(
+    file_path: Path,
+    st: os.stat_result,
+    *,
+    approved_rel: str,
+    ctx: _LogitDumpContext,
+    cutoff: float,
+    me_uid: int,
+    expected_fp: dict | None = None,
+) -> list[str]:
+    """Single unified keep/protect decision function called identically by BOTH plan and apply."""
+    reasons: list[str] = []
+    real_wd = ctx.work_data_dir
+
+    def _add(r: str) -> None:
+        if r and r not in reasons:
+            reasons.append(r)
+
+    for hb in ctx.host_blocks:
+        _add(hb)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        _add('not_regular_file')
+    if st.st_dev != ctx.root_dev:
+        _add('crosses_filesystem_mount')
+    if st.st_uid != me_uid:
+        _add(f'different_owner_uid:{st.st_uid}')
+    approved_dir = real_wd / approved_rel
+    try:
+        rel_to_wd = file_path.relative_to(real_wd)
+        file_path.relative_to(approved_dir)
+    except ValueError:
+        _add('outside_approved_run')
+        return reasons
+    rel_posix, file_parts, approved_parts = rel_to_wd.as_posix(), rel_to_wd.parts, tuple(approved_rel.split('/'))
+
+    if _classify_logit_dump_file(file_path, real_wd, rows_cache=ctx.rows_cache) is None:
+        _add('not_raw_logit_dump_file')
+    _add(_logit_dump_protected_path_reason(file_parts, approved_parts))
+    if st.st_mtime > cutoff:
+        _add('within_logit_dump_ttl_mtime')
+    if st.st_ctime > cutoff:
+        _add('within_logit_dump_ttl_ctime')
+
+    rstate = ctx.run_local.get(approved_rel) or {}
+    if rstate.get('unreadable_err'):
+        _add(str(rstate['unreadable_err']))
+    if float(rstate.get('newest_ts') or 0.0) > cutoff:
+        _add('run_dir_within_logit_dump_ttl')
+    run_root_dir = real_wd.joinpath(*_ld_run_root_parts(approved_parts))
+    cur_anc = file_path.parent
+    while True:
+        for r in (rstate.get('markers') or {}).get(cur_anc, ()):
+            _add(r)
+        for r in (rstate.get('notes') or {}).get(cur_anc, ()):
+            _add(r)
+        if cur_anc == run_root_dir or cur_anc == real_wd or cur_anc.parent == cur_anc:
+            break
+        cur_anc = cur_anc.parent
+    for mdir, mlist in (rstate.get('markers') or {}).items():
+        if inside(mdir, approved_dir):
+            for r in mlist:
+                _add(r)
+
+    keys: _ApprovedRunKeys = ctx.evidence['run_keys'][approved_rel]
+    assoc_ids: set[int] = ctx.evidence['assoc_ids_by_run'].get(approved_rel, set())
+    for pin in ctx.pins:
+        pin_text = f'{pin.rel} {pin.reason}'
+        if (
+            any(related(file_path, pp) or related(approved_dir, pp) for pp in pin.protected_paths)
+            or _ld_mentions_run(pin_text, keys)
+            or _ld_mentions_item_id(pin_text, assoc_ids) is not None
+        ):
+            _add(f'evidence_pin:{pin.owner}')
+            break
+    for srel, target_p in ctx.symlinks:
+        if target_p != real_wd and (inside(file_path, target_p) or target_p == file_path):
+            _add(f'symlink_reference_in_work_data:{srel}')
+            break
+    for r in ctx.manifests.get(approved_rel, ()):
+        _add(r)
+    for r in ctx.docs_reasons.get(approved_rel, ()):
+        _add(r)
+    for r in ctx.evidence['reasons_by_run'].get(approved_rel, ()):
+        _add(r)
+    for jlabel, jpref, jtext in ctx.evidence['job_refs']:
+        if jpref is not None:
+            if jpref == '' or rel_posix == jpref or rel_posix.startswith(jpref + '/') or jpref.startswith(rel_posix + '/'):
+                _add(f'active_job_script_prefix:{jlabel}:{jpref or "work/data"}')
+        elif jtext and _ld_mentions_run(jtext, keys):
+            _add(f'active_job_script_ref:{jlabel}')
+    busy_items = ctx.busy_paths.items() if isinstance(ctx.busy_paths, dict) else ((bp, set()) for bp in ctx.busy_paths)
+    for bp, pids in busy_items:
+        if bp == file_path or (bp != real_wd and inside(bp, real_wd) and related(bp, file_path)):
+            pid_tag = f':pid={min(pids)}' if pids else ''
+            _add(f'in_use_by_process{pid_tag}')
+            break
+    if st.st_ino in ctx.held_inodes:
+        _add('holds_locked_file')
+    for m_src, m_name, _ in ctx.surviving_mounts:
+        if related(m_src, file_path):
+            _add(f'mounted_by_container:{m_name}')
+            break
+    for ar in _active_ref_reasons(ctx.active_refs, full_path=str(file_path), rel_path=rel_posix, tokens=keys.name_tokens):
+        _add(ar)
+
+    if expected_fp is not None:
+        alloc_b = st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+        checks = (
+            ((st.st_dev, st.st_ino) != (int(expected_fp['dev']), int(expected_fp['ino'])), 'plan_inode_changed'),
+            (st.st_size != int(expected_fp['size']), 'plan_size_changed'),
+            (st.st_mtime_ns != int(expected_fp['mtime_ns']), 'plan_mtime_changed'),
+            ('ctime_ns' in expected_fp and st.st_ctime_ns != int(expected_fp['ctime_ns']), 'plan_ctime_changed'),
+            ('alloc_bytes' in expected_fp and alloc_b != int(expected_fp['alloc_bytes']), 'plan_alloc_bytes_changed'),
+            ('nlink' in expected_fp and st.st_nlink != int(expected_fp['nlink']), 'plan_nlink_changed'),
+        )
+        for failed, code in checks:
+            if failed:
+                _add(code)
+                break
+    return reasons
+
+
+@contextlib.contextmanager
+def _reverify_logit_dump_before_unlink(
+    parent_fd: int,
+    child_name: str,
+    *,
+    expected_st: os.stat_result,
+    expected_dev: int,
+    expected_uid: int,
+    expected_alloc_bytes: int,
+):
+    """Post-audit, pre-unlinkat descriptor-anchored verification holding exclusive flock across unlinkat."""
+    open_flags = os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC | os.O_NONBLOCK
+    vfd: int | None = None
+    locked = False
+
+    def _release() -> None:
+        nonlocal vfd, locked
+        if vfd is not None:
+            fd_c, was_l = vfd, locked
+            vfd, locked = None, False
+            try:
+                if was_l:
+                    try:
+                        fcntl.flock(fd_c, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd_c)
+
+    skip_reason: str | None = None
+    try:
+        vfd = os.open(child_name, open_flags, dir_fd=parent_fd)
+        try:
+            fcntl.flock(vfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            skip_reason = 'rechecked:post_audit_holds_locked_file'
+        except OSError as lock_err:
+            if lock_err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                skip_reason = 'rechecked:post_audit_holds_locked_file'
+            else:
+                skip_reason = f'rechecked:post_audit_lock_check_error:{lock_err.errno or type(lock_err).__name__}'
+
+        if skip_reason is None:
+            fd_st = os.fstat(vfd)
+            post_st = os.lstat(child_name, dir_fd=parent_fd)
+            exp_pair = (expected_st.st_dev, expected_st.st_ino)
+            fd_alloc = fd_st.st_blocks * 512 if fd_st.st_blocks > 0 else fd_st.st_size
+            post_alloc = post_st.st_blocks * 512 if post_st.st_blocks > 0 else post_st.st_size
+            if stat.S_ISLNK(post_st.st_mode) or not stat.S_ISREG(post_st.st_mode) or not stat.S_ISREG(fd_st.st_mode):
+                skip_reason = 'rechecked:post_audit_not_regular_file'
+            elif post_st.st_dev != expected_dev or fd_st.st_dev != expected_dev:
+                skip_reason = 'rechecked:post_audit_crosses_filesystem_mount'
+            elif post_st.st_uid != expected_uid or fd_st.st_uid != expected_uid:
+                skip_reason = f'rechecked:post_audit_different_owner_uid:{post_st.st_uid}'
+            elif (fd_st.st_dev, fd_st.st_ino) != exp_pair or (post_st.st_dev, post_st.st_ino) != exp_pair:
+                skip_reason = 'rechecked:post_audit_inode_changed'
+            elif fd_st.st_size != expected_st.st_size or post_st.st_size != expected_st.st_size:
+                skip_reason = 'rechecked:post_audit_size_changed'
+            elif fd_st.st_mtime_ns != expected_st.st_mtime_ns or post_st.st_mtime_ns != expected_st.st_mtime_ns:
+                skip_reason = 'rechecked:post_audit_mtime_changed'
+            elif fd_st.st_ctime_ns != expected_st.st_ctime_ns or post_st.st_ctime_ns != expected_st.st_ctime_ns:
+                skip_reason = 'rechecked:post_audit_ctime_changed'
+            elif fd_alloc != expected_alloc_bytes or post_alloc != expected_alloc_bytes:
+                skip_reason = 'rechecked:post_audit_alloc_bytes_changed'
+            elif fd_st.st_nlink != expected_st.st_nlink or post_st.st_nlink != expected_st.st_nlink:
+                skip_reason = 'rechecked:post_audit_nlink_changed'
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            skip_reason = f'rechecked:post_audit_nofollow_refused:{err.errno}'
+        elif err.errno == errno.ENOENT:
+            skip_reason = 'rechecked:post_audit_vanished'
+        else:
+            skip_reason = f'rechecked:post_audit_open_error:{err.errno or type(err).__name__}'
+    except BaseException:
+        _release()
+        raise
+
+    if skip_reason is not None:
+        _release()
+        yield skip_reason
+        return
+    try:
+        yield None
+    finally:
+        _release()
+
+
+def _resolve_work_data_dir_for_logit_dumps(cache_root: Path, payload: dict) -> Path | None:
+    raw_wd = payload.get('work_data_dir')
+    if isinstance(raw_wd, str) and raw_wd.strip():
+        cand = Path(raw_wd).expanduser()
+        return cand if _is_real_dir(cand) else None
+    if cache_root.exists() and not cache_root.is_symlink() and cache_root.is_dir():
+        rr = real(cache_root)
+        if rr.name == 'caches' and rr.parent.name == 'peerswarm.state' and _is_real_dir(rr.parent):
+            cand = rr.parent / 'work' / 'data'
+            return cand if _is_real_dir(cand) else None
+    return None
+
+
+def _ld_kept_entry(target: str, rel: str, reasons: list[str], *, bytes_val: int = 0, kind: str = 'work_data_logit_dump', meta: dict | None = None) -> dict:
+    item = {'kind': kind, 'cleanup_class': 'logit-dumps', 'target': target, 'rel': rel, 'bytes': bytes_val, 'reasons': reasons}
+    if meta:
+        item['meta'] = meta
+    return item
+
+
+def _plan_work_data_logit_dumps(
+    *,
+    approved_runs: list[str],
+    ctx: _LogitDumpContext,
+    now: float,
+    cutoff: float,
+    me_uid: int,
+) -> tuple[list[dict], list[dict], int, int, list[str]]:
+    real_wd = ctx.work_data_dir
+    candidates, kept, warnings = [], [], []
+    seen_recl, seen_kept = set(), set()
+    recl_bytes = kept_bytes = 0
+
+    for approved_rel in approved_runs:
+        rstate = ctx.run_local.get(approved_rel) or {}
+        if rstate.get('missing'):
+            raise LivenessError(f'approved run folder not found under work/data/: {approved_rel}')
+        open_err = str(rstate.get('open_err') or '')
+        if open_err.startswith('symlink_or_not_dir:'):
+            raise LivenessError(f'approved run folder refused ({open_err}): {approved_rel}')
+        if not rstate.get('files') and rstate.get('unreadable_err'):
+            kept.append(_ld_kept_entry(
+                str(real_wd / approved_rel), f'work/data/{approved_rel}',
+                [str(rstate['unreadable_err'])],
+                kind='work_data_logit_dump_run', meta={'approved_run': approved_rel},
+            ))
+            continue
+        for child_path, st in rstate.get('files') or ():
+            rule = _classify_logit_dump_file(child_path, real_wd, rows_cache=ctx.rows_cache)
+            if rule is None:
+                continue
+            alloc_b = st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+            age_h = round(max(0.0, (now - max(st.st_mtime, st.st_ctime)) / 3600.0), 2)
+            rel_str = f'work/data/{child_path.relative_to(real_wd).as_posix()}'
+            ino_pair = (st.st_dev, st.st_ino)
+            keep_r = logit_dump_reasons_to_keep(child_path, st, approved_rel=approved_rel, ctx=ctx, cutoff=cutoff, me_uid=me_uid)
+            entry = {
+                'kind': 'work_data_logit_dump', 'cleanup_class': 'logit-dumps',
+                'target': str(child_path), 'rel': rel_str, 'bytes': alloc_b, 'age_hours': age_h,
+                'inode': {'dev': st.st_dev, 'ino': st.st_ino},
+                'meta': {
+                    'approved_run': approved_rel, 'match_rule': rule, 'size': st.st_size,
+                    'alloc_bytes': alloc_b, 'mtime_ns': st.st_mtime_ns, 'ctime_ns': st.st_ctime_ns,
+                    'nlink': st.st_nlink,
+                },
+            }
+            if keep_r:
+                entry['reasons'] = keep_r
+                kept.append(entry)
+                if ino_pair not in seen_kept:
+                    seen_kept.add(ino_pair)
+                    kept_bytes += alloc_b
+            else:
+                entry['reason'] = f'approved_logit_dump:{rule}'
+                if ino_pair in seen_recl:
+                    entry['bytes'] = 0
+                    entry['meta']['hardlink_duplicate'] = True
+                else:
+                    seen_recl.add(ino_pair)
+                    recl_bytes += alloc_b
+                candidates.append(entry)
+    return candidates, kept, recl_bytes, kept_bytes, warnings
+
+
+def _apply_work_data_logit_dumps(
+    *,
+    work_data_dir: Path,
+    root_dev: int,
+    db_path: Path,
+    approved_runs: list[str],
+    approved_paths: list[str],
+    approved_file_fingerprints: dict[str, dict],
+    plan_in_sha256: str,
+    repo_root: Path | None,
+    coordinator_host: str,
+    cache_root: Path,
+    now_dt: dt.datetime,
+    cutoff: float,
+    me_uid: int,
+    coordinator_pins: list[dict],
+    docker_bin: str,
+    require_docker: bool,
+    extra_active_refs: list[dict],
+    actor: str,
+    actor_source: str,
+    run_id: str,
+    host: str,
+    write_host_audit,
+) -> tuple[list[dict], list[dict], list[str], int, str]:
+    real_wd = real(work_data_dir)
+    removed, kept, errors = [], [], []
+    reclaimed_alloc = 0
+    seen_removed, deleted_parent_dirs = set(), set()
+
+    runs_desc = sorted(approved_runs, key=len, reverse=True)
+    targets_by_run: dict[str, list[str]] = {rel: [] for rel in approved_runs}
+    for raw_tgt in approved_paths:
+        matched = ''
+        try:
+            rp = Path(raw_tgt).relative_to(real_wd).as_posix()
+            matched = next((ar for ar in runs_desc if rp.startswith(ar + '/')), '')
+        except ValueError:
+            pass
+        if matched:
+            targets_by_run[matched].append(raw_tgt)
+        else:
+            kept.append(_ld_kept_entry(raw_tgt, raw_tgt, ['rechecked:outside_approved_runs']))
+
+    def _refresh_ctx() -> _LogitDumpContext:
+        real.cache_clear()
+        return _build_logit_dump_context(
+            work_data_dir=real_wd, root_dev=root_dev, db_path=db_path, approved_runs=approved_runs,
+            repo_root=repo_root, coordinator_host=coordinator_host, cache_root=cache_root,
+            now_dt=now_dt, coordinator_pins=coordinator_pins, docker_bin=docker_bin,
+            require_docker=require_docker, extra_active_refs=extra_active_refs,
+            ignore_dir_paths=deleted_parent_dirs, fail_closed_unreadable_procs=True,
+        )
+
+    for approved_rel in approved_runs:
+        run_targets = targets_by_run.get(approved_rel) or []
+        if not run_targets:
+            continue
+        try:
+            ctx = _refresh_ctx()
+        except (LivenessError, PinError, OSError) as err:
+            return removed, kept, errors, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+
+        for raw_tgt in run_targets:
+            if time.monotonic() - ctx.refreshed_mono >= LOGIT_DUMP_APPLY_REFRESH_SECS:
+                try:
+                    ctx = _refresh_ctx()
+                except (LivenessError, PinError, OSError) as err:
+                    return removed, kept, errors, reclaimed_alloc, f'mid_apply_refresh_failed: {err}'
+
+            tgt_path = Path(raw_tgt)
+            fp = approved_file_fingerprints.get(raw_tgt)
+            try:
+                rel_to_wd = tgt_path.relative_to(real_wd)
+            except ValueError:
+                kept.append(_ld_kept_entry(raw_tgt, raw_tgt, ['rechecked:outside_work_data']))
+                continue
+            rel_parts, rel_str = rel_to_wd.parts, f'work/data/{rel_to_wd.as_posix()}'
+            parent_fd, p_err = _open_dir_chain_nofollow(real_wd, rel_parts[:-1], root_dev)
+            if parent_fd is None:
+                kept.append(_ld_kept_entry(raw_tgt, rel_str, [f'rechecked:parent_dir_{p_err}']))
+                continue
+            try:
+                child_name = rel_parts[-1]
+                try:
+                    cur_st = os.lstat(child_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    kept.append(_ld_kept_entry(raw_tgt, rel_str, ['rechecked:vanished_before_apply']))
+                    continue
+                except OSError as err:
+                    kept.append(_ld_kept_entry(raw_tgt, rel_str, [f'rechecked:lstat_error:{err.errno or type(err).__name__}']))
+                    continue
+                alloc_b = cur_st.st_blocks * 512 if cur_st.st_blocks > 0 else cur_st.st_size
+                if fp is None:
+                    kept.append(_ld_kept_entry(raw_tgt, rel_str, ['rechecked:missing_plan_fingerprint'], bytes_val=alloc_b))
+                    continue
+
+                keep_r = logit_dump_reasons_to_keep(
+                    tgt_path, cur_st, approved_rel=approved_rel, ctx=ctx, cutoff=cutoff, me_uid=me_uid, expected_fp=fp,
+                )
+                if keep_r:
+                    kept.append(_ld_kept_entry(raw_tgt, rel_str, [f'rechecked:{r}' for r in keep_r], bytes_val=alloc_b))
+                    continue
+
+                base_audit = {
+                    'run_id': run_id, 'phase': 'logit_dumps', 'actor': actor, 'actor_source': actor_source,
+                    'host': host, 'kind': 'work_data_logit_dump', 'target': raw_tgt, 'rel': rel_str,
+                    'approved_run': approved_rel, 'plan_sha256': plan_in_sha256,
+                }
+                try:
+                    write_host_audit({
+                        **base_audit, 'timestamp_utc': utc_stamp(), 'event': 'gc.delete_intent',
+                        'inode': {'dev': cur_st.st_dev, 'ino': cur_st.st_ino}, 'size': cur_st.st_size,
+                        'mtime_ns': cur_st.st_mtime_ns, 'ctime_ns': cur_st.st_ctime_ns, 'bytes': alloc_b,
+                    })
+                except OSError as err:
+                    return removed, kept, errors, reclaimed_alloc, f'failed writing durable logit_dump intent audit: {err}'
+
+                del_status, del_error = 'removed', ''
+                with _reverify_logit_dump_before_unlink(
+                    parent_fd, child_name, expected_st=cur_st, expected_dev=root_dev,
+                    expected_uid=me_uid, expected_alloc_bytes=alloc_b,
+                ) as post_skip:
+                    if post_skip is not None:
+                        del_status = 'skipped_recheck'
+                    else:
+                        try:
+                            os.unlink(child_name, dir_fd=parent_fd)
+                        except OSError as err:
+                            del_status, del_error = 'error', f'{raw_tgt}: {err}'
+
+                res_row = {
+                    **base_audit, 'timestamp_utc': utc_stamp(), 'event': 'gc.delete_result',
+                    'bytes': alloc_b if del_status == 'removed' else 0, 'result': del_status,
+                }
+                if post_skip is not None:
+                    res_row['skip_reason'] = post_skip
+                if del_error:
+                    res_row['error'] = del_error
+                try:
+                    write_host_audit(res_row)
+                except OSError as err:
+                    return removed, kept, errors, reclaimed_alloc, f'failed writing durable logit_dump result audit: {err}'
+
+                if del_status == 'removed':
+                    deleted_parent_dirs.add(tgt_path.parent)
+                    ino_pair = (cur_st.st_dev, cur_st.st_ino)
+                    eff_b = 0 if ino_pair in seen_removed else alloc_b
+                    seen_removed.add(ino_pair)
+                    reclaimed_alloc += eff_b
+                    removed.append({
+                        'kind': 'work_data_logit_dump', 'cleanup_class': 'logit-dumps', 'target': raw_tgt,
+                        'rel': rel_str, 'bytes': eff_b, 'approved_run': approved_rel, 'result': 'removed',
+                    })
+                elif del_status == 'skipped_recheck':
+                    kept.append(_ld_kept_entry(raw_tgt, rel_str, [post_skip], bytes_val=alloc_b))
+                else:
+                    errors.append(del_error)
+            finally:
+                os.close(parent_fd)
+
+    return removed, kept, errors, reclaimed_alloc, ''
+
+
 def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map: dict[str, list[str]]) -> tuple[str, ...]:
     wip_inst = str(cand.meta.get('wip_instance') or '')
     slot_tokens = tuple(wip_slots_map.get(wip_inst, ())) if wip_inst else ()
@@ -15536,7 +17175,12 @@ def run_host_agent(payload: dict) -> dict:
 
     now_dt = _parse_utc(payload.get('now_utc'))
     now = now_dt.timestamp()
-    raw_older_hours = payload.get('older_than_hours', 24.0)
+    _default_older_h = (
+        LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
+        if str(payload.get('cleanup_class') or payload.get('class') or 'scraps') == 'logit-dumps'
+        else 24.0
+    )
+    raw_older_hours = payload.get('older_than_hours', _default_older_h)
     try:
         older_hours, older_secs = _validate_positive_age(
             raw_older_hours, scale_to_secs=3600.0, name='older_than_hours', now=now,
@@ -15607,11 +17251,12 @@ def run_host_agent(payload: dict) -> dict:
             'role': role,
             'status': 'error',
             'exit_code': 2,
-            'error': f'invalid cleanup_class: {cleanup_class!r} (expected scraps, build-caches, docker, or all)',
+            'error': f'invalid cleanup_class: {cleanup_class!r} (expected scraps, build-caches, docker, logit-dumps, or all)',
         }
     include_scraps = cleanup_class in ('scraps', 'all')
     include_build_caches = cleanup_class in ('build-caches', 'all')
     include_docker = cleanup_class in ('docker', 'all')
+    include_logit_dumps = cleanup_class == 'logit-dumps'
     no_kache = bool(payload.get('no_kache', False))
     build_cache_block_reasons = list(payload.get('build_cache_host_block_reasons') or [])
     wip_liveness_block_reasons = list(payload.get('wip_liveness_block_reasons') or [])
@@ -16164,6 +17809,60 @@ def run_host_agent(payload: dict) -> dict:
 
     # -------------------- PLAN MODE (STRICTLY READ-ONLY) --------------------
     if mode == 'plan':
+        if include_logit_dumps:
+            if is_remote:
+                return {
+                    'host': host, 'role': role, 'status': 'skipped',
+                    'skip_reason': 'logit_dumps_local_coordinator_only', 'exit_code': 0,
+                    'cleanup_class': cleanup_class, 'applicable_classes': applicable_classes,
+                    'present_build_caches': present_build_caches,
+                    'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
+                    'detail': f'remote host {host} is not scanned for --class logit-dumps',
+                    'candidates': [], 'kept': [], 'removed': [], 'errors': [], 'totals': _ld_totals(),
+                }
+            try:
+                approved_logit_runs = normalize_approved_logit_runs(payload.get('approved_logit_runs'))
+                wd_dir = _resolve_work_data_dir_for_logit_dumps(cache_root, payload)
+                if wd_dir is None:
+                    raise LivenessError('work_data_dir_not_found_for_logit_dumps')
+                raw_db = payload.get('peerswarm_db_path')
+                if not isinstance(raw_db, str) or not raw_db.strip():
+                    raise LivenessError('peerswarm_db_path_required_for_logit_dumps')
+                raw_repo = payload.get('repo_root')
+                repo_root_p = Path(raw_repo).expanduser() if isinstance(raw_repo, str) and raw_repo.strip() else None
+                ld_ctx = _build_logit_dump_context(
+                    work_data_dir=wd_dir, root_dev=os.stat(wd_dir).st_dev,
+                    db_path=Path(raw_db).expanduser(), approved_runs=approved_logit_runs,
+                    repo_root=repo_root_p, coordinator_host=str(payload.get('coordinator_host') or host),
+                    cache_root=cache_root, now_dt=now_dt, coordinator_pins=coordinator_pins,
+                    docker_bin=docker_bin, require_docker=require_docker, extra_active_refs=active_refs,
+                )
+                ld_cands, ld_kept, ld_recl_b, ld_kept_b, ld_warns = _plan_work_data_logit_dumps(
+                    approved_runs=approved_logit_runs, ctx=ld_ctx, now=now, cutoff=cutoff, me_uid=os.getuid(),
+                )
+            except (LivenessError, PinError, OSError, ValueError) as error:
+                return {
+                    'host': host, 'role': role, 'status': 'error', 'exit_code': 2,
+                    'cleanup_class': cleanup_class, 'cache_root': str(cache_root),
+                    'error': f'logit_dumps_plan_error: {error}',
+                }
+            return {
+                'host': host, 'role': role, 'status': 'ok', 'exit_code': 0,
+                'cleanup_class': cleanup_class, 'applicable_classes': applicable_classes,
+                'present_build_caches': present_build_caches, 'present_wip_instances': [],
+                'kache_status': 'skipped_for_logit_dumps',
+                'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
+                'docker_present': docker_present, 'partial_procs': partial_procs,
+                'unreadable_user_procs': unknown_partial_procs, 'placement_current_targets': {},
+                'frozen_usage': '', 'protected_serving_containers': protected_serving,
+                'warnings': ld_warns, 'remote_script_scan_failures': [],
+                'candidates': ld_cands, 'kept': _attach_reason_keys(ld_kept), 'removed': [], 'errors': [],
+                'totals': _ld_totals(
+                    reclaimable_paths=len(ld_cands), reclaimable_bytes=ld_recl_b,
+                    kept_paths=len(ld_kept), kept_bytes=ld_kept_b,
+                ),
+            }
+
         plan_container_refs = _extract_container_broad_mount_refs(
             surviving_containers, cache_root, extra_roots=agent_extra_roots,
         )
@@ -16579,6 +18278,64 @@ def run_host_agent(payload: dict) -> dict:
         return out
 
     try:
+        if include_logit_dumps:
+            if is_remote:
+                return _abort_result('logit_dumps_apply_local_coordinator_only')
+            plan_in_sha256 = str(payload.get('plan_in_sha256') or '').strip()
+            if approved_paths is None or not plan_in_sha256:
+                return _abort_result('logit_dumps_apply_requires_reviewed_plan')
+            try:
+                approved_logit_runs = normalize_approved_logit_runs(payload.get('approved_logit_runs'))
+            except ValueError as error:
+                return _abort_result(str(error))
+            wd_dir = _resolve_work_data_dir_for_logit_dumps(cache_root, payload)
+            if wd_dir is None:
+                return _abort_result('work_data_dir_not_found_for_logit_dumps')
+            raw_db = payload.get('peerswarm_db_path')
+            if not isinstance(raw_db, str) or not raw_db.strip():
+                return _abort_result('peerswarm_db_path_required_for_logit_dumps')
+            raw_repo = payload.get('repo_root')
+            repo_root_p = Path(raw_repo).expanduser() if isinstance(raw_repo, str) and raw_repo.strip() else None
+            raw_fps = payload.get('approved_file_fingerprints') or {}
+            approved_fps = {str(k): dict(v) for k, v in raw_fps.items() if isinstance(v, dict)} if isinstance(raw_fps, dict) else {}
+            ld_rem, ld_kept, ld_errs, ld_alloc, ld_abort = _apply_work_data_logit_dumps(
+                work_data_dir=wd_dir, root_dev=os.stat(wd_dir).st_dev, db_path=Path(raw_db).expanduser(),
+                approved_runs=approved_logit_runs, approved_paths=list(approved_paths),
+                approved_file_fingerprints=approved_fps, plan_in_sha256=plan_in_sha256,
+                repo_root=repo_root_p, coordinator_host=str(payload.get('coordinator_host') or host),
+                cache_root=cache_root, now_dt=now_dt, cutoff=cutoff, me_uid=os.getuid(),
+                coordinator_pins=coordinator_pins, docker_bin=docker_bin, require_docker=require_docker,
+                extra_active_refs=active_refs, actor=actor, actor_source=actor_source,
+                run_id=run_id, host=host, write_host_audit=_write_host_audit,
+            )
+            removed.extend(ld_rem)
+            kept_out.extend(ld_kept)
+            errors.extend(ld_errs)
+            removed_paths += len(ld_rem)
+            reclaimed_alloc += ld_alloc
+            if ld_abort:
+                return _abort_result(ld_abort)
+            freed_df = max(0, (_free_bytes_safe(cache_root) if cache_root.is_dir() else 0) - free_before)
+            return {
+                'host': host, 'role': role, 'status': 'ok' if not errors else 'partial_error',
+                'exit_code': 1 if errors else 0, 'cleanup_class': cleanup_class,
+                'applicable_classes': applicable_classes, 'present_build_caches': present_build_caches,
+                'present_wip_instances': [], 'kache_status': 'skipped_for_logit_dumps',
+                'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
+                'docker_present': docker_present, 'partial_procs': partial_procs,
+                'unreadable_user_procs': unknown_partial_procs, 'placement_current_targets': {},
+                'frozen_usage': '', 'protected_serving_containers': protected_serving,
+                'warnings': [], 'remote_script_scan_failures': [], 'candidates': [],
+                'kept': _attach_reason_keys(kept_out), 'removed': removed, 'errors': errors,
+                'host_audit_rows': host_audit_rows,
+                'totals': _ld_totals(
+                    reclaimable_paths=len(approved_paths), kept_paths=len(ld_kept),
+                    kept_bytes=sum(int(k.get('bytes', 0)) for k in kept_out),
+                    removed_paths=removed_paths, reclaimed_bytes_allocated=reclaimed_alloc,
+                    reclaimed_bytes_df=freed_df,
+                ),
+            }
+
         # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
         # Track every container outcome explicitly so Phase 2 deletes unlocked wip_root/wip_run paths in the
         # SAME pass ONLY when every container that mounted/owned them succeeded in Phase 1 (or vanished)

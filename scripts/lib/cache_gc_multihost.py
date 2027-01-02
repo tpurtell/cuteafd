@@ -3848,6 +3848,13 @@ def _merge_exclusive_hosts_api(liveness: PeerswarmLiveness, api_data: dict) -> N
         liveness.exclusive_hosts[hname] = existing
 
 
+def _plan_content_sha256(report: dict) -> str:
+    """Canonical SHA-256 over a plan JSON object excluding its own ``plan_sha256`` field."""
+    body = {k: v for k, v in report.items() if k != 'plan_sha256'}
+    raw = json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
 def load_and_validate_plan_in(
     plan_path: Path,
     *,
@@ -3856,6 +3863,7 @@ def load_and_validate_plan_in(
     now_dt: dt.datetime,
     max_age_minutes: float = DEFAULT_PLAN_MAX_AGE_MINUTES,
     cleanup_class: str = 'scraps',
+    approved_runs: list[str] | None = None,
     no_kache: bool = False,
     allow_busy: bool = False,
 ) -> dict[str, dict]:
@@ -3896,6 +3904,26 @@ def load_and_validate_plan_in(
             f'--plan-in --allow-busy mismatch: plan had allow_busy={raw_plan_allow_busy} '
             f'but --apply requested allow_busy={bool(allow_busy)} ({plan_path})'
         )
+    plan_in_sha256: str | None = None
+    if cleanup_class == 'logit-dumps':
+        recorded_sha = data.get('plan_sha256')
+        expected_sha = _plan_content_sha256(data)
+        if not isinstance(recorded_sha, str) or recorded_sha != expected_sha:
+            raise ConfigError(
+                f'--plan-in plan_sha256 missing or mismatch for --class logit-dumps ({plan_path}); '
+                'plan file may have been modified after generation'
+            )
+        plan_in_sha256 = recorded_sha
+        try:
+            plan_runs = host_agent.normalize_approved_logit_runs(data.get('approved_runs'))
+            req_runs = host_agent.normalize_approved_logit_runs(approved_runs)
+        except ValueError as error:
+            raise ConfigError(f'--plan-in invalid approved_runs for --class logit-dumps: {error}') from error
+        if plan_runs != req_runs:
+            raise ConfigError(
+                f'--plan-in approved_runs mismatch: plan covers {plan_runs!r} '
+                f'but --apply requested {req_runs!r} ({plan_path})'
+            )
 
     raw_ts = data.get('generated_at_utc')
     if not isinstance(raw_ts, str) or not raw_ts.strip():
@@ -3939,6 +3967,7 @@ def load_and_validate_plan_in(
         approved_cids: list[str] = []
         approved_paths: list[str] = []
         approved_inodes: dict[str, list[int]] = {}
+        approved_file_fingerprints: dict[str, dict] = {}
         approved_path_deps: dict[str, list[str]] = {}
         approved_image_ids: list[str] = []
         approved_image_deps: dict[str, list[str]] = {}
@@ -3990,6 +4019,21 @@ def load_and_validate_plan_in(
                     ino = c.get('inode')
                     if isinstance(ino, dict) and 'dev' in ino and 'ino' in ino:
                         approved_inodes[tgt] = [int(ino['dev']), int(ino['ino'])]
+                        if kind == 'work_data_logit_dump' and 'size' in meta and 'mtime_ns' in meta:
+                            fp_rec: dict[str, int | str] = {
+                                'dev': int(ino['dev']),
+                                'ino': int(ino['ino']),
+                                'size': int(meta['size']),
+                                'mtime_ns': int(meta['mtime_ns']),
+                                'alloc_bytes': int(meta.get('alloc_bytes', c.get('bytes', 0))),
+                            }
+                            if meta.get('ctime_ns') is not None:
+                                fp_rec['ctime_ns'] = int(meta['ctime_ns'])
+                            if meta.get('nlink') is not None:
+                                fp_rec['nlink'] = int(meta['nlink'])
+                            if meta.get('approved_run'):
+                                fp_rec['approved_run'] = str(meta['approved_run'])
+                            approved_file_fingerprints[tgt] = fp_rec
                     if deps:
                         approved_path_deps[tgt] = deps
         reviewed[spec.name] = {
@@ -3999,6 +4043,8 @@ def load_and_validate_plan_in(
             'approved_cids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes,
+            'approved_file_fingerprints': approved_file_fingerprints,
+            'plan_in_sha256': plan_in_sha256,
             'approved_path_deps': approved_path_deps,
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps,
@@ -4677,6 +4723,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     )
     if report.get('plan_in'):
         lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
+    if report.get('approved_runs'):
+        lines.append(f"Approved runs (--approved-run): {', '.join(report['approved_runs'])}")
     liveness_info = report.get('liveness') or {}
     active_jobs_val = liveness_info.get('active_jobs')
     active_tickets_val = liveness_info.get('active_tickets')
@@ -4850,6 +4898,13 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'unmanaged_digest_pinned_image', 'docker_image_rm_conflict',
                             'image_tags_changed_', 'image_digests_changed_',
                             'active_docker_build_process', 'dependent_container_not_removed',
+                            'within_logit_dump_ttl_', 'run_dir_within_logit_dump_ttl',
+                            'keep_marker_file', 'keep_note_in_run_dir', 'unreadable_run_dir',
+                            'symlink_reference_in_work_data', 'open_item_manifest_ref',
+                            'referenced_in_docs', 'associated_item_open', 'active_review',
+                            'active_operator_ask', 'unacked_message', 'active_resource_lease',
+                            'active_job', 'keep_directive_in_', 'mounted_by_container',
+                            'holds_locked_file', 'post_audit_', 'plan_',
                         ))
                         for r in rs
                     ):
@@ -4961,11 +5016,12 @@ def run_multihost_gc(
     cache_root: Path,
     config_path: Path,
     hosts_spec: str,
-    older_than_hours: float = DEFAULT_OLDER_THAN_HOURS,
+    older_than_hours: float | None = None,
     keep_newest_placements: int = DEFAULT_KEEP_NEWEST_PLACEMENTS,
     apply: bool = False,
     actor: str | None = None,
     cleanup_class: str = 'scraps',
+    approved_runs: Iterable[str] | None = None,
     no_kache: bool = False,
     allow_busy: bool = False,
     session_id: str | None = None,
@@ -4999,6 +5055,12 @@ def run_multihost_gc(
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     now_ts = now_dt.timestamp()
+    if older_than_hours is None:
+        older_than_hours = (
+            host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
+            if cleanup_class == 'logit-dumps'
+            else DEFAULT_OLDER_THAN_HOURS
+        )
     older_than_hours = _validate_finite_positive_float(
         older_than_hours, '--older-than-hours', scale_to_secs=3600.0, now_ts=now_ts,
     )
@@ -5013,7 +5075,15 @@ def run_multihost_gc(
         raise ConfigError(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
         )
-    if apply and cleanup_class in ('build-caches', 'docker', 'all') and plan_in is None:
+    normalized_approved_runs: list[str] = []
+    if cleanup_class == 'logit-dumps':
+        try:
+            normalized_approved_runs = host_agent.normalize_approved_logit_runs(approved_runs)
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
+    elif approved_runs:
+        raise ConfigError('--approved-run / --approved-runs-file require --class logit-dumps')
+    if apply and cleanup_class in ('build-caches', 'docker', 'logit-dumps', 'all') and plan_in is None:
         raise ConfigError(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
             '(generate and review a plan first with --plan --plan-out FILE)'
@@ -5129,6 +5199,10 @@ def run_multihost_gc(
             'totals': totals,
             'hosts': final_host_results,
         }
+        if cleanup_class == 'logit-dumps':
+            report['approved_runs'] = list(normalized_approved_runs)
+            if not apply:
+                report['plan_sha256'] = _plan_content_sha256(report)
 
         if plan_out is not None:
             _write_atomic(plan_out, json.dumps(report, indent=2) + '\n')
@@ -5182,6 +5256,7 @@ def run_multihost_gc(
             now_dt=now_dt,
             max_age_minutes=plan_max_age_minutes,
             cleanup_class=cleanup_class,
+            approved_runs=normalized_approved_runs if cleanup_class == 'logit-dumps' else None,
             no_kache=no_kache,
             allow_busy=allow_busy,
         )
@@ -5214,6 +5289,33 @@ def run_multihost_gc(
 
     # Fail closed on unreadable/corrupt PeerSwarm SQLite BEFORE touching any host!
     liveness = load_full_liveness()
+    if cleanup_class == 'logit-dumps':
+        # Load & verify all 8 SQLite evidence tables ONLY for --class logit-dumps (never breaks scraps/other classes).
+        host_agent.load_logit_dump_evidence(
+            db_path,
+            normalized_approved_runs,
+            inventory.state_dir / 'work' / 'data',
+            coordinator_host=inventory.coordinator_host,
+        )
+
+    def _skipped_logit_dumps_remote_host_report(spec: HostSpec) -> dict:
+        return {
+            'host': spec.name,
+            'role': spec.role,
+            'status': 'skipped',
+            'skip_reason': 'logit_dumps_local_coordinator_only',
+            'exit_code': 0,
+            'ssh_invoked': False,
+            'detail': (
+                f'remote host {spec.name} is not scanned for --class logit-dumps '
+                f'(local coordinator {inventory.coordinator_host} work/data/ only)'
+            ),
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [],
+            'totals': _empty_host_totals(),
+        }
     observed_scan_failures_lock = threading.Lock()
     observed_scan_failures: list[dict] = []
     observed_scan_failure_keys: set[tuple] = set()
@@ -5400,6 +5502,8 @@ def run_multihost_gc(
         approved_cids=None,
         approved_paths=None,
         approved_inodes=None,
+        approved_file_fingerprints=None,
+        plan_in_sha256=None,
         approved_path_deps=None,
         approved_image_ids=None,
         approved_image_deps=None,
@@ -5536,6 +5640,12 @@ def run_multihost_gc(
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
+            'approved_logit_runs': list(normalized_approved_runs) if cleanup_class == 'logit-dumps' else None,
+            'approved_file_fingerprints': approved_file_fingerprints or {},
+            'plan_in_sha256': plan_in_sha256 or '',
+            'peerswarm_db_path': str(db_path.resolve()) if cleanup_class == 'logit-dumps' else None,
+            'repo_root': str(inventory.repo_root) if cleanup_class == 'logit-dumps' else None,
+            'coordinator_host': inventory.coordinator_host,
             # Never authorize shared archives from the implicit --apply plan or cron.
             'reviewed_nest_wip': (reviewed_plan_by_host[spec.name]['reviewed_nest_wip']
                                   if spec.is_local and mode == 'apply' and reviewed_plan_by_host else []),
@@ -5564,6 +5674,9 @@ def run_multihost_gc(
         groups_by_lock: dict[str, list[tuple[int, HostSpec]]] = {}
         deferred_coord_plan: list[tuple[int, HostSpec]] = []
         for idx, spec in enumerate(target_hosts):
+            if cleanup_class == 'logit-dumps' and not spec.is_local:
+                planned_by_idx[idx] = _skipped_logit_dumps_remote_host_report(spec)
+                continue
             if not allow_busy:
                 excl = liveness.exclusive_hosts.get(spec.name)
                 if excl:
@@ -5711,6 +5824,8 @@ def run_multihost_gc(
             approved_cids: list[str],
             approved_paths: list[str],
             approved_inodes: dict[str, list[int]],
+            approved_file_fingerprints: dict[str, dict],
+            plan_in_sha256: str | None,
             approved_path_deps: dict[str, list[str]],
             approved_image_ids: list[str],
             approved_image_deps: dict[str, list[str]],
@@ -5742,6 +5857,8 @@ def run_multihost_gc(
                 approved_cids=approved_cids,
                 approved_paths=approved_paths,
                 approved_inodes=approved_inodes,
+                approved_file_fingerprints=approved_file_fingerprints,
+                plan_in_sha256=plan_in_sha256,
                 approved_path_deps=approved_path_deps,
                 approved_image_ids=approved_image_ids,
                 approved_image_deps=approved_image_deps,
@@ -5789,6 +5906,19 @@ def run_multihost_gc(
             installed_sigterm = True
         try:
             for idx, spec in enumerate(target_hosts):
+                approved_file_fingerprints: dict[str, dict] = {}
+                host_plan_in_sha256: str | None = None
+                if cleanup_class == 'logit-dumps' and not spec.is_local:
+                    res = _skipped_logit_dumps_remote_host_report(spec)
+                    host_results.append(res)
+                    _append_host_audit_fsync(
+                        cache_root, res, ts=now_iso, run_id=run_id,
+                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                        session_id=validated_session, cleanup_class=cleanup_class,
+                        allow_busy=allow_busy,
+                    )
+                    completed_hosts.append(spec.name)
+                    continue
                 if reviewed_plan_by_host is not None:
                     rev = reviewed_plan_by_host[spec.name]
                     if rev['status'] != 'ok':
@@ -5815,6 +5945,8 @@ def run_multihost_gc(
                     approved_cids = rev['approved_cids']
                     approved_paths = rev['approved_paths']
                     approved_inodes = rev['approved_inodes']
+                    approved_file_fingerprints = rev.get('approved_file_fingerprints') or {}
+                    host_plan_in_sha256 = rev.get('plan_in_sha256')
                     approved_path_deps = rev.get('approved_path_deps') or {}
                     approved_image_ids = rev.get('approved_image_ids') or []
                     approved_image_deps = rev.get('approved_image_deps') or {}
@@ -5935,6 +6067,8 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_file_fingerprints=approved_file_fingerprints,
+                        plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
@@ -5992,6 +6126,8 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_file_fingerprints=approved_file_fingerprints,
+                        plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
@@ -6107,6 +6243,8 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_file_fingerprints=approved_file_fingerprints,
+                        plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
