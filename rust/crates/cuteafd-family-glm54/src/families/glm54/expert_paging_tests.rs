@@ -1040,7 +1040,7 @@ fn load_expert_static_ranking_rejects_duplicate_numeric_layer_keys() -> Result<(
 }
 
 /// `#1746`: GLM-5.4's `scheduler::Backend::at_expert_boundary` without swaps, and with them (a held round defers commits,
-/// Ask `#455`; a landing orders nothing and leaves the decode deltas). An error at any boundary ends the backend.
+/// Ask `#455`; a landing orders nothing and leaves the decode deltas; an idle server orders what was used). An error at any boundary ends the backend.
 /// Uses `PartialExpertCache::new_with_pull_for_test` because `Host::partial` holds
 /// `shared::experts::cache::PartialExpertCache` with a private `online` field.
 #[test]
@@ -1078,7 +1078,7 @@ fn glm54_expert_boundaries_cover_on_static_off_and_errors() -> Result<()> {
     };
 
     for (mode, failing) in [(None, Boundary::Land), (Some("static"), Boundary::Land), (Some("on"), Boundary::Land),
-        (Some("on"), Boundary::Pump), (Some("on"), Boundary::Tick), (Some("on"), Boundary::Idle)] {
+        (Some("on"), Boundary::Pump), (Some("on"), Boundary::Tick), (Some("on"), Boundary::Idle), (Some("on"), Boundary::Order)] {
         let (_fixture, library, deployment) = make_parts(mode)?;
         let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
         let ids = deployment.args.devices();

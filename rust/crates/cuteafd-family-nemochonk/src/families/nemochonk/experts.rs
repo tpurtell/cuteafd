@@ -7086,6 +7086,7 @@ mod tests {
             let err = adapter.at_expert_boundary(failing).unwrap_err();
             assert!(format!("{err:#}").contains("injected failure"), "{failing:?}: {err:#}");
             assert!(adapter.require_live().is_err(), "{failing:?}: the adapter goes on after an error");
+            for at in [Boundary::Idle, Boundary::Order] { assert!(adapter.at_expert_boundary(at).is_err(), "{at:?} of a stopped adapter"); }
 
             adapter
                 .execution()

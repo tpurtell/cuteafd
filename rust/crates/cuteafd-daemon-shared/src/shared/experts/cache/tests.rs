@@ -171,9 +171,9 @@ fn arm3_policy_capped_swaps_rank_within_fixed_spark_groups() -> Result<()> {
             expert_pools: keys(groups)?.into_iter().map(Some).collect(),
             initial_resident: vec![0, 1, 4],
         };
-        let mut policy = AdaptivePerLayerPolicy::new(Default::default(), &[spec], 0)?;
-        policy.observe_layer(3, 0, 30, &[(0, 2), (2, 12), (4, 1), (5, 10), (6, 30)]);
-        let (swaps, stalled) = policy.choose_swaps(0, 4, blocked);
+        let mut policy = AdaptivePerLayerPolicy::new(Default::default(), &[spec], ServedNs(0))?;
+        policy.observe_layer(3, ServedNs(0), 30, &[(0, 2), (2, 12), (4, 1), (5, 10), (6, 30)]);
+        let (swaps, stalled) = policy.choose_swaps(ServedNs(0), 0, 4, blocked, |_, _| false);
         Ok((swaps.into_iter().map(|d| (d.promote_expert, d.evict_expert, d.pool.spark_ep_rank))
             .collect::<Vec<_>>(), stalled))
     };
@@ -210,44 +210,44 @@ fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_bre
         max_swaps_per_step: 2,
         ..Default::default()
     };
-    let mut pol = AdaptivePerLayerPolicy::new(cfg, &[spec_l3, spec_l4], 0)?;
+    let mut pol = AdaptivePerLayerPolicy::new(cfg, &[spec_l3, spec_l4], ServedNs(0))?;
 
     // Give resident 0,1 score 10.0; cold 2 score 13.0 (ratio 1.30 < 1.35 -> MUST NOT swap!).
-    pol.observe_layer(3, 0, 10, &[(0, 10), (1, 10), (2, 13)]);
-    let none = pol.select_swaps(0, 4, &BTreeSet::new());
+    pol.observe_layer(3, ServedNs(0), 10, &[(0, 10), (1, 10), (2, 13)]);
+    let none = pol.select_swaps(ServedNs(0), 0, 4, &BTreeSet::new());
     assert!(none.is_empty(), "ratio 1.30 < 1.35 hysteresis must block swap");
 
     // Push cold 2 AND cold 3 to 14 (ratio 1.40 > 1.35). Deterministic tie-break must promote
     // lower expert_id (2) and evict higher resident expert_id (1)!
-    pol.observe_layer(3, 0, 1, &[(2, 1), (3, 14)]);
+    pol.observe_layer(3, ServedNs(0), 1, &[(2, 1), (3, 14)]);
     // Also give fq6 cold expert 5 score 5 vs resident 4 score 0 -> must match ONLY fq6 victim 4!
-    pol.observe_layer(3, 0, 1, &[(5, 5)]);
+    pol.observe_layer(3, ServedNs(0), 1, &[(5, 5)]);
     // And layer 4 cold 2 score 20 vs resident 0,1 score 0 -> highest gain across layers!
-    pol.observe_layer(4, 0, 1, &[(2, 20)]);
+    pol.observe_layer(4, ServedNs(0), 1, &[(2, 20)]);
 
     // Budget capped at max_swaps_per_step = 2: picks L4(2->1, gain 20) and L3 fq6(5->4, gain 5)
     // ahead of L3 fq4(2->1, gain 4)!
-    let picks = pol.select_swaps(0, 4, &BTreeSet::new());
+    let picks = pol.select_swaps(ServedNs(0), 0, 4, &BTreeSet::new());
     assert_eq!(picks.len(), 2);
     assert_eq!((picks[0].layer_id, picks[0].promote_expert, picks[0].evict_expert, picks[0].pool.codes), (4, 2, 1, fq4));
     assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].pool.codes), (3, 5, 4, fq6));
 
     // Commit L4(2 -> evict 1) at t = 1s: expert 2 is now held until t = 3s.
-    pol.commit_swap(4, 2, 1, 1_000_000_000, false, (0, 0));
+    pol.commit_swap(4, 2, 1, ServedNs(1_000_000_000), false, (0, 0));
     // Give resident 0 huge score so expert 2 is the lowest resident on L4, and make cold 3 huge at t=2s.
-    pol.observe_layer(4, 2_000_000_000, 1, &[(0, 100), (3, 50)]);
-    let during_hold = pol.select_swaps(2_000_000_000, 4, &BTreeSet::new());
+    pol.observe_layer(4, ServedNs(2_000_000_000), 1, &[(0, 100), (3, 50)]);
+    let during_hold = pol.select_swaps(ServedNs(2_000_000_000), 2_000_000_000, 4, &BTreeSet::new());
     assert!(
         !during_hold.iter().any(|d| d.layer_id == 4 && d.evict_expert == 2),
         "newly promoted expert 2 must be protected during min_hold_ns"
     );
     // After hold expires (t = 3.1s), expert 2 becomes evictable cleanly!
-    let after_hold = pol.select_swaps(3_100_000_000, 4, &BTreeSet::new());
+    let after_hold = pol.select_swaps(ServedNs(3_100_000_000), 3_100_000_000, 4, &BTreeSet::new());
     assert!(after_hold.iter().any(|d| d.layer_id == 4 && d.promote_expert == 3 && d.evict_expert == 2));
 
     // Verify dual-timescale decay works monotonically.
     let s_before = pol.expert_score(4, 3).unwrap();
-    pol.observe_layer(4, 13_100_000_000, 0, &[]);
+    pol.observe_layer(4, ServedNs(13_100_000_000), 0, &[]);
     let s_after = pol.expert_score(4, 3).unwrap();
     assert!(s_after > 0.0 && s_after < s_before * 0.5);
     Ok(())
@@ -350,15 +350,15 @@ fn width_classes_partition_victims_and_stalls_even_with_identical_codes() -> Res
         initial_resident: vec![0, 1, 2, 6],
     };
     let mut policy = AdaptivePerLayerPolicy::new(
-        OnlinePolicyConfig { max_swaps_per_step: 3, ..Default::default() }, &[spec], 0,
+        OnlinePolicyConfig { max_swaps_per_step: 3, ..Default::default() }, &[spec], ServedNs(0),
     )?;
-    policy.observe_layer(3, 0, 10, &[(3, 5), (4, 9), (5, 10), (7, 3)]);
-    let (picks, stalls) = policy.choose_swaps(0, 3, &[(3, large)].into());
+    policy.observe_layer(3, ServedNs(0), 10, &[(3, 5), (4, 9), (5, 10), (7, 3)]);
+    let (picks, stalls) = policy.choose_swaps(ServedNs(0), 0, 3, &[(3, large)].into(), |_, _| false);
     assert_eq!(stalls, 1);
     assert_eq!(picks.iter().map(|d| (d.pool, d.promote_expert, d.evict_expert)).collect::<Vec<_>>(),
         [(small, 3, 1), (codes.uniform(), 7, 6)]);
     let all_blocked = [(3, small), (3, large), (3, codes.uniform())].into();
-    assert_eq!(policy.choose_swaps(0, 3, &all_blocked), (vec![], 3));
+    assert_eq!(policy.choose_swaps(ServedNs(0), 0, 3, &all_blocked, |_, _| false), (vec![], 3));
     Ok(())
 }
 
@@ -398,6 +398,8 @@ struct MockPullInner {
     serial: u64,
     down: bool,
     share_bytes: u32,
+    /// Expert-parallel groups of Sparks: an expert lies on those of one.
+    groups: usize,
     share_override: Option<Vec<Share>>,
     tickets: Vec<MockPullTicket>,
     /// Tracks active non-ended `(offset, ticket)` to panic immediately on ANY slot-range reuse!
@@ -417,6 +419,7 @@ impl MockPullClient {
                 serial: 0,
                 down: false,
                 share_bytes,
+                groups: 1,
                 share_override: None,
                 tickets: Vec::new(),
                 live_ranges: BTreeMap::new(),
@@ -479,12 +482,14 @@ impl ExpertPullClient for MockPullClient {
         TEST_WORLD
     }
 
-    fn shares(&self, _key: ExpertKey) -> Result<Vec<Share>, PullError> {
+    fn shares(&self, key: ExpertKey) -> Result<Vec<Share>, PullError> {
         let inner = self.inner.borrow();
         if let Some(custom) = &inner.share_override {
             return Ok(custom.clone());
         }
-        Ok((0..TEST_WORLD)
+        let tp = TEST_WORLD / inner.groups;
+        let group = if inner.groups == 1 { 0 } else { cuteafd_core::tp_units::fitq_expert_group(key.expert as usize, 16, inner.groups).unwrap().ep_rank };
+        Ok((group * tp..(group + 1) * tp)
             .map(|r| Share {
                 rank: r as u8,
                 bytes: inner.share_bytes,
@@ -7266,7 +7271,10 @@ fn landings_after_prefill_or_while_idle_leave_the_decode_share_alone() -> Result
         for _ in 0..LANDINGS {
             run.now += 200_000_000;
             match landing {
-                Some(Boundary::Idle) => assert!(run.driver.idle_at(run.now)?.again.is_none(), "nothing is under way"),
+                Some(Boundary::Order) => {
+                    run.driver.idle_at(run.now)?;
+                    assert!(run.driver.order_at(run.now)?.again.is_none(), "nothing is under way");
+                }
                 Some(_) => { run.driver.land_transfers_at(run.now)?; }
                 None => {}
             }
@@ -7281,7 +7289,13 @@ fn landings_after_prefill_or_while_idle_leave_the_decode_share_alone() -> Result
         Ok((run.rule(), run.on_card()?))
     };
     let without = run(None)?;
-    for landing in [Boundary::Land, Boundary::Idle] { assert_eq!(run(Some(landing))?, without, "{landing:?}: decides on as without landings"); }
+    for landing in [Boundary::Land, Boundary::Order] {
+        let with = run(Some(landing))?;
+        // The use of the experts, which the rule copies at every turn, fades in a prefill and not while no request is served.
+        let own = |rule: &str| rule.split(", uses: ").next().unwrap().to_owned();
+        assert_eq!((own(&with.0), with.1), (own(&without.0), without.1), "{landing:?}: decides on as without landings");
+        assert_eq!(with.0 == without.0, landing == Boundary::Land);
+    }
     Ok(())
 }
 
@@ -7910,3 +7924,4 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
 
 /// The controller of the map at the boundaries of the driver (#1769).
 mod controlled;
+mod idle;

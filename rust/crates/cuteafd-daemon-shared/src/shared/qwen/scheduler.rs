@@ -344,7 +344,7 @@ pub trait Backend<'a> {
     fn accept(&self, verified: &mut [Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()>;
     /// Runs `at` on the online expert map, inside the guard that stops the engine after an error: `at.run(map)`, where `map`
-    /// is `None` if the launch has no such map. The scheduler alone says when. Only [`Boundary::Idle`] has something to wait for.
+    /// is `None` if the launch has no such map. The scheduler alone says when. Only [`Boundary::Idle`] and [`Boundary::Order`] have something to wait for.
     fn at_expert_boundary(&self, _at: Boundary) -> Result<Next> { Ok(Next::default()) }
     /// [`boundary::release`](crate::shared::experts::cache::boundary::release) on the same map, without the guard: a round that
     /// failed lets go too.
@@ -3497,11 +3497,15 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             engine.poll_idle()?;
                             let received = loop {
                                 if elastic_wakeup.is_some() { engine.poll_elastic_vmm(cache, family)?; }
-                                // A request that is here already goes first, and a server that ends moves nothing more: an error there
-                                // would make a failure of it.
-                                let ends = receive.is_closed() || elastic_stop_signal.as_ref()
-                                    .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
-                                let experts = if receive.is_empty() && !ends { engine.at_expert_boundary(Boundary::Idle)? } else { Next::default() };
+                                let mut experts = Next::default();
+                                for at in [Boundary::Idle, Boundary::Order] {
+                                    // A request that is here already goes first, and a server that ends moves nothing more: an error there
+                                    // would make a failure of it.
+                                    let ends = receive.is_closed() || elastic_stop_signal.as_ref()
+                                        .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
+                                    if ends || !receive.is_empty() { break; }
+                                    experts = engine.at_expert_boundary(at)?;
+                                }
                                 let arms = IdleArms {
                                     elastic: elastic_wakeup.as_deref().map(|wakeup| (wakeup, elastic_idle_interval.unwrap_or(Duration::from_secs(1)))),
                                     stop: elastic_stop_signal.as_ref().map(|(flag, notify)| (&**flag, &**notify)),
@@ -10240,10 +10244,10 @@ mod probed_decode_tests {
         Ok(())
     }
 
-    /// The last decode step has ordered a swap, and no request follows. The transfer's end wakes the server, it lands, comes back for
-    /// the repack, commits, and is silent. The next request is served as ever.
+    /// The last decode step has used an expert that is not on the card, and no request follows. The server orders it, the transfer's end
+    /// wakes it, it lands, comes back for the repack, commits, and is silent. The next request is served as ever.
     #[test]
-    fn an_idle_server_lands_what_was_ordered_and_is_silent() -> Result<()> {
+    fn an_idle_server_orders_what_was_used_lands_it_and_is_silent() -> Result<()> {
         use crate::shared::experts::cache::test_pull_harness::{build_held_single_card_driver, seed_masked_misses, FIXTURE_COLD_EXPERT, FIXTURE_LAYER_ID};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         for paired in [false, true] {
@@ -10261,7 +10265,7 @@ mod probed_decode_tests {
                         let snapshot = tempfile::tempdir()?;
                         let (driver, _stream, _) = build_held_single_card_driver(library, snapshot.path(), "qwen4", held)?;
                         let observer = driver.observer();
-                        let (driver, ordered) = (RefCell::new(driver), Cell::new(false));
+                        let (driver, used) = (RefCell::new(driver), Cell::new(false));
                         TEST_STOP_WAIT_HOOKS.with(|cell| *cell.borrow_mut() = Some(TestStopWaitHooks {
                             on_enabled: None,
                             on_pending: Some(Box::new(move || { let _ = asleep.send(()); })),
@@ -10271,10 +10275,7 @@ mod probed_decode_tests {
                             let mut driver = driver.borrow_mut();
                             if at == Boundary::Idle {
                                 let _ = idle.send("idle");
-                                if !ordered.replace(true) {
-                                    seed_masked_misses(&observer, FIXTURE_LAYER_ID, FIXTURE_COLD_EXPERT as u32, 8);
-                                    driver.tick()?;
-                                }
+                                if !used.replace(true) { seed_masked_misses(&observer, FIXTURE_LAYER_ID, FIXTURE_COLD_EXPERT as u32, 8); }
                             }
                             let next = at.run(Some(&mut driver))?;
                             committed.store(driver.telemetry().swaps_committed, Ordering::Release);
@@ -10295,8 +10296,8 @@ mod probed_decode_tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let boundaries = std::iter::from_fn(|| happened.recv_timeout(Duration::from_millis(50)).ok()).take(100).count();
-                // One for the transfer and one for the repack; a slow fixture may find the repack running once more.
-                assert!((2..=20).contains(&boundaries), "{boundaries} boundaries for one swap");
+                // One for the transfer, and more while the repack runs.
+                assert!((1..=20).contains(&boundaries), "{boundaries} boundaries for one swap");
                 assert_silent(&happened, "everything is committed");
 
                 let (request, mut reply) = make_native_request("a", 1);
@@ -10312,27 +10313,36 @@ mod probed_decode_tests {
         Ok(())
     }
 
-    /// Requests first: no idle boundary before one that is here already, and none after one that came during a boundary, whatever
-    /// rings. An error at an idle boundary ends the server as at any other, and a server that is closed does not wait for a transfer.
+    /// Requests first: no idle boundary before one that is here already, and none after one that came during a boundary, neither the half
+    /// that orders nor another one, whatever rings. An error at either half ends the server as at any other boundary, and a server that
+    /// is closed does not wait for a transfer.
     #[test]
     fn a_request_goes_before_an_idle_boundary_and_an_error_at_one_ends_the_server() -> Result<()> {
-        for fails in [false, true] {
+        for fails in [None, Some(Boundary::Idle), Some(Boundary::Order)] {
             let (_turns, _fixture, library) = idle_fixture()?;
             let (events, happened) = std::sync::mpsc::channel();
             let (tx, mut rx) = mpsc::channel(4);
             let (first, _first_reply) = make_native_request("a", 1);
-            let (second, _second_reply) = make_native_request("b", 1);
+            let (second, _second_reply) = make_native_request("b", 2);
             tx.blocking_send(first)?;
-            let (during, idle) = (RefCell::new(vec![(Some(tx.clone()), None), (Some(tx), Some(second))]), events.clone());
+            // From the last to the first: nothing during the first two halves, the second request during the third, the end of all senders during
+            // the fifth.
+            let last = tx.clone();
+            let (during, idle) = (RefCell::new(vec![(Some(tx), None), (None, None), (Some(last), Some(second)), (None, None), (None, None)]), events.clone());
             let ring = Arc::new(tokio::sync::Notify::new());
             let looks = Cell::new(0);
             let map = move |at: Boundary| {
-                if at != Boundary::Idle { return Ok(Next::default()); }
-                let _ = idle.send("idle");
+                let _ = idle.send(match at {
+                    Boundary::Idle => "idle",
+                    Boundary::Order => "order",
+                    Boundary::Land => "land",
+                    Boundary::Tick => "tick",
+                    Boundary::Hold | Boundary::Pump => "round",
+                });
+                if !matches!(at, Boundary::Idle | Boundary::Order) { return Ok(Next::default()); }
                 looks.set(looks.get() + 1);
                 anyhow::ensure!(looks.get() < 50, "the rings keep the request waiting");
-                anyhow::ensure!(!fails, "injected failure at an idle boundary");
-                // The second request during the first boundary, the end of all senders during the second.
+                anyhow::ensure!(fails != Some(at), "injected failure at an idle boundary");
                 if let Some((tx, request)) = during.borrow_mut().pop() {
                     if let (Some(tx), Some(request)) = (tx, request) { tx.try_send(request).unwrap(); }
                 }
@@ -10342,12 +10352,13 @@ mod probed_decode_tests {
             let served = serve_fixture(&library, &mut rx, &events, None, None, None, Some(Box::new(map)));
             drop(events);
             let happened: Vec<_> = happened.iter().collect();
-            if fails {
+            if let Some(fails) = fails {
                 assert!(format!("{:#}", served.unwrap_err()).contains("injected failure at an idle boundary"));
-                assert_eq!(happened, ["poll_idle", "prefill", "poll_idle", "idle"]);
+                let halves: &[&str] = if fails == Boundary::Idle { &["idle"] } else { &["idle", "order"] };
+                assert_eq!(happened, [&["poll_idle", "prefill", "land", "poll_idle"], halves].concat());
             } else {
                 served?;
-                assert_eq!(happened, ["poll_idle", "prefill", "poll_idle", "idle", "prefill", "poll_idle", "idle"]);
+                assert_eq!(happened, ["poll_idle", "prefill", "land", "poll_idle", "idle", "order", "idle", "prefill", "land", "round", "round", "decode", "tick", "poll_idle", "idle", "order"]);
             }
         }
         Ok(())
@@ -10364,7 +10375,7 @@ mod probed_decode_tests {
             let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop = Some((Arc::clone(&flag), Arc::new(tokio::sync::Notify::new())));
             let tx = RefCell::new(Some(tx));
-            let map = |at: Boundary| { anyhow::ensure!(at != Boundary::Idle, "an idle boundary of a server that ends"); Ok(Next::default()) };
+            let map = |at: Boundary| { anyhow::ensure!(!matches!(at, Boundary::Idle | Boundary::Order), "an idle boundary of a server that ends"); Ok(Next::default()) };
             // `poll_idle` is the last thing before the boundary.
             serve_fixture_ending(&library, &mut rx, &events, stop, None, None, Some(Box::new(map)), Box::new(|| match closed {
                 true => drop(tx.borrow_mut().take()),
@@ -12796,7 +12807,7 @@ mod probed_decode_tests {
             fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
                 self.note(match at {
                     // Before the first request and after the last; `an_idle_server_*` are about it.
-                    Boundary::Idle => return Ok(Next::default()),
+                    Boundary::Idle | Boundary::Order => return Ok(Next::default()),
                     Boundary::Hold => "hold",
                     Boundary::Pump => "pump",
                     Boundary::Land => "land",

@@ -67,6 +67,15 @@ impl SwapPoolKey {
     }
 }
 
+/// Time by the policy's clock, which stands still while no request is served: an hour without a request is no hour without use.
+/// Fading, the hold, the watch of a swap's worth and every choice go by it. Deadlines are in real time, a plain `u64`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServedNs(pub u64);
+
+impl ServedNs {
+    fn since(self, earlier: Self) -> u64 { self.0.saturating_sub(earlier.0) }
+}
+
 /// Configuration for the Arm 3 adaptive per-layer hot-expert controller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OnlinePolicyConfig {
@@ -187,7 +196,7 @@ pub struct SwapValue {
     pub layer_id: usize,
     pub promote_expert: usize,
     pub evict_expert: usize,
-    pub committed_ns: u64,
+    pub committed_ns: ServedNs,
     pub hits_gained: u64,
     pub hits_lost: u64,
 }
@@ -204,7 +213,8 @@ struct ExpertTrack {
     in_flight: bool,
     retiring: bool,
     /// When a swap brought it onto the card; `None` for experts of the startup fill.
-    installed_ns: Option<u64>,
+    installed_ns: Option<ServedNs>,
+    /// In real time: its last transfer failed, and it is not tried again before.
     cooldown_until_ns: u64,
 }
 
@@ -213,7 +223,7 @@ struct LayerTrack {
     /// Swap keys with a pool on the card, ascending.
     pools: Vec<SwapPoolKey>,
     experts: Vec<ExpertTrack>,
-    last_update_ns: u64,
+    last_update_ns: ServedNs,
     total_waves: u64,
 }
 
@@ -225,7 +235,7 @@ pub struct AdaptivePerLayerPolicy {
     /// Hits gained and lost of the swaps matured since the last throttle decision, and their number.
     throttle: (u64, u64, u64),
     /// The first observed wave: the averages have seen nothing before it.
-    first_observed_ns: Option<u64>,
+    first_observed_ns: Option<ServedNs>,
     layers: BTreeMap<usize, LayerTrack>,
     /// Committed swaps still watched, oldest first; the hits are the experts' counts at the commit.
     watched: VecDeque<SwapValue>,
@@ -235,7 +245,7 @@ pub struct AdaptivePerLayerPolicy {
 }
 
 impl AdaptivePerLayerPolicy {
-    pub fn new(config: OnlinePolicyConfig, specs: &[LayerPolicySpec], start_ns: u64) -> Result<Self> {
+    pub fn new(config: OnlinePolicyConfig, specs: &[LayerPolicySpec], start_ns: ServedNs) -> Result<Self> {
         config.validate()?;
         let mut layers = BTreeMap::new();
         for spec in specs {
@@ -352,7 +362,7 @@ impl AdaptivePerLayerPolicy {
     pub fn observe_layer(
         &mut self,
         layer_id: usize,
-        now_ns: u64,
+        now_ns: ServedNs,
         wave_delta: u64,
         distinct_counts: &[(usize, u64)],
     ) {
@@ -360,7 +370,7 @@ impl AdaptivePerLayerPolicy {
             return;
         };
         if now_ns > layer.last_update_ns {
-            let dt = (now_ns - layer.last_update_ns) as f64;
+            let dt = now_ns.since(layer.last_update_ns) as f64;
             let decay_s = (-dt / self.config.tau_short_ns as f64).exp();
             let decay_l = (-dt / self.config.tau_long_ns as f64).exp();
             for e in &mut layer.experts {
@@ -387,10 +397,10 @@ impl AdaptivePerLayerPolicy {
     /// constant rate grows with its time constant, so each is divided by the time it has effectively
     /// seen: the blend is then one of rates (waves per second), as in the replay simulator. The decay since
     /// the layer's last update is part of the weights, so layers seen at different times compare.
-    fn weights(&self, layer: &LayerTrack, now_ns: u64) -> (f64, f64) {
+    fn weights(&self, layer: &LayerTrack, now_ns: ServedNs) -> (f64, f64) {
         let first = self.first_observed_ns.unwrap_or(now_ns);
-        let elapsed = now_ns.saturating_sub(first).max(1_000_000) as f64;
-        let stale = now_ns.saturating_sub(layer.last_update_ns) as f64;
+        let elapsed = now_ns.since(first).max(1_000_000) as f64;
+        let stale = now_ns.since(layer.last_update_ns) as f64;
         let weight = |share: f64, tau_ns: u64| {
             let tau = tau_ns as f64;
             share * (-stale / tau).exp() / (tau * 1e-9 * (1.0 - (-elapsed / tau).exp()))
@@ -418,7 +428,8 @@ impl AdaptivePerLayerPolicy {
         out.extend(layer.experts.iter().map(|track| Self::score(weights, track)));
     }
 
-    /// Select up to `budget` deterministic swaps across all swappable layers.
+    /// Select up to `budget` deterministic swaps across all swappable layers, at `served_ns` by the policy's clock and `now_ns` in real
+    /// time.
     ///
     /// Guarantees:
     /// - Every candidate matches exact code pair, width class and any fixed Spark EP group.
@@ -429,19 +440,23 @@ impl AdaptivePerLayerPolicy {
     /// - Strictly deterministic ordering via `f64::total_cmp` + `(layer_id, promote_expert, evict_expert)`.
     pub fn select_swaps(
         &self,
+        served_ns: ServedNs,
         now_ns: u64,
         budget: usize,
         blocked_pools: &BTreeSet<(usize, SwapPoolKey)>,
     ) -> Vec<SwapDecision> {
-        self.choose_swaps(now_ns, budget, blocked_pools).0
+        self.choose_swaps(served_ns, now_ns, budget, blocked_pools, |_, _| false).0
     }
 
-    /// [`Self::select_swaps`], and how many of the swaps it would have chosen without `blocked_pools` lie in one.
+    /// [`Self::select_swaps`] without the experts (layer, expert) that are `out_of_reach`, and how many of the swaps it would have chosen
+    /// without `blocked_pools` lie in one.
     pub fn choose_swaps(
         &self,
+        served_ns: ServedNs,
         now_ns: u64,
         budget: usize,
         blocked_pools: &BTreeSet<(usize, SwapPoolKey)>,
+        out_of_reach: impl Fn(usize, usize) -> bool,
     ) -> (Vec<SwapDecision>, usize) {
         let limit = budget.min(self.config.max_swaps_per_step);
         if limit == 0 {
@@ -455,7 +470,7 @@ impl AdaptivePerLayerPolicy {
         let mut pools: Vec<(Option<(usize, f64)>, Option<(usize, f64)>)> = Vec::new();
 
         for (&layer_id, layer) in &self.layers {
-            let weights = self.weights(layer, now_ns);
+            let weights = self.weights(layer, served_ns);
             pools.clear();
             pools.resize(layer.pools.len(), (None, None));
             for (eid, track) in layer.experts.iter().enumerate() {
@@ -465,7 +480,7 @@ impl AdaptivePerLayerPolicy {
                 }
                 let s = Self::score(weights, track);
                 if track.resident {
-                    if track.installed_ns.is_some_and(|at| now_ns.saturating_sub(at) < hold_ns) {
+                    if track.installed_ns.is_some_and(|at| served_ns.since(at) < hold_ns) {
                         continue;
                     }
                     // Lowest score; tie-break: the higher expert_id is evicted first.
@@ -473,7 +488,7 @@ impl AdaptivePerLayerPolicy {
                         pool.1 = Some((eid, s));
                     }
                 } else {
-                    if now_ns < track.cooldown_until_ns || s < min_cold {
+                    if now_ns < track.cooldown_until_ns || s < min_cold || out_of_reach(layer_id, eid) {
                         continue;
                     }
                     // Highest score; tie-break: the lower expert_id is promoted first.
@@ -541,7 +556,7 @@ impl AdaptivePerLayerPolicy {
         layer_id: usize,
         promote_expert: usize,
         evict_expert: usize,
-        now_ns: u64,
+        now_ns: ServedNs,
         evicted_needs_retire: bool,
         buffered: (u64, u64),
     ) {
@@ -564,7 +579,7 @@ impl AdaptivePerLayerPolicy {
         layer_id: usize,
         promote_expert: usize,
         evict_expert: usize,
-        now_ns: u64,
+        now_ns: ServedNs,
         evicted_needs_retire: bool,
     ) {
         self.commit_swap_inner(
@@ -584,7 +599,7 @@ impl AdaptivePerLayerPolicy {
         layer_id: usize,
         promote_expert: usize,
         evict_expert: usize,
-        now_ns: u64,
+        now_ns: ServedNs,
         evicted_needs_retire: bool,
         buffered: (u64, u64),
         start_watch: bool,
@@ -620,7 +635,7 @@ impl AdaptivePerLayerPolicy {
     /// Start watches for swaps committed via [`Self::commit_swap_deferred_watch`], snapshotting
     /// their baseline counts (`appearances + buffered`) at `now_ns`. Because `now_ns` is
     /// monotonic, appending keeps `self.watched` ordered by `committed_ns`.
-    pub fn start_pending_watches(&mut self, now_ns: u64, buffered: impl Fn(usize, usize) -> u64) {
+    pub fn start_pending_watches(&mut self, now_ns: ServedNs, buffered: impl Fn(usize, usize) -> u64) {
         for (layer_id, promote_expert, evict_expert) in self.pending_watches.drain(..) {
             let count = |eid: usize| {
                 self.layers
@@ -642,10 +657,10 @@ impl AdaptivePerLayerPolicy {
 
     /// The swaps whose watch time ended, with what each was worth. They drive the throttle.
     /// `buffered` gives the waves of `(layer, expert)` not observed yet, as in [`Self::commit_swap`].
-    pub fn mature_swaps(&mut self, now_ns: u64, buffered: impl Fn(usize, usize) -> u64) -> Vec<SwapValue> {
+    pub fn mature_swaps(&mut self, now_ns: ServedNs, buffered: impl Fn(usize, usize) -> u64) -> Vec<SwapValue> {
         let mut matured = Vec::new();
         while let Some(&swap) = self.watched.front() {
-            if now_ns < swap.committed_ns.saturating_add(self.config.swap_eval_ns) {
+            if now_ns.since(swap.committed_ns) < self.config.swap_eval_ns {
                 break;
             }
             self.watched.pop_front();
@@ -665,7 +680,7 @@ impl AdaptivePerLayerPolicy {
     /// Abort an in-flight promotion (cancelled, `Failed(Link)`, `Failed(Starved)`, etc.).
     ///
     /// Leaves `promote_expert` cold on Spark and `evict_expert` resident on card; optionally
-    /// places `promote_expert` in retry cooldown so it is not re-requested immediately.
+    /// places `promote_expert` in retry cooldown, in real time, so it is not re-requested immediately.
     pub fn abort_promotion(
         &mut self,
         layer_id: usize,
@@ -691,9 +706,10 @@ impl AdaptivePerLayerPolicy {
         self.layers.get(&layer_id).and_then(|layer| layer.experts.get(expert_id)).is_some_and(|expert| now_ns < expert.cooldown_until_ns)
     }
 
-    /// When the first of the experts that cool down may be tried again.
-    pub fn next_cooled_ns(&self, now_ns: u64) -> Option<u64> {
-        self.layers.values().flat_map(|layer| &layer.experts).map(|expert| expert.cooldown_until_ns).filter(|&until| until > now_ns).min()
+    /// When the first of the experts that cool down may be tried again, without those (layer, expert) that are `out_of_reach`.
+    pub fn next_cooled_ns(&self, now_ns: u64, out_of_reach: impl Fn(usize, usize) -> bool) -> Option<u64> {
+        self.layers.iter().flat_map(|(&layer, track)| track.experts.iter().enumerate().map(move |(expert, track)| (layer, expert, track.cooldown_until_ns)))
+            .filter(|&(layer, expert, until)| until > now_ns && !out_of_reach(layer, expert)).map(|(.., until)| until).min()
     }
 
     /// Clear `retiring` once the evicted expert's old epoch has completed on the GPU.
@@ -723,55 +739,56 @@ mod value_tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
+    const fn at(ns: u64) -> ServedNs { ServedNs(ns) }
 
     fn policy(config: OnlinePolicyConfig, experts: usize, resident: usize) -> AdaptivePerLayerPolicy {
         let codes = ExpertCodePair { fc1_marker: 4, fc2_marker: 4 };
         let spec = LayerPolicySpec { layer_id: 0, total_experts: experts, expert_pools: vec![Some(codes.uniform()); experts],
             initial_resident: (0..resident).collect() };
-        AdaptivePerLayerPolicy::new(config, &[spec], 0).unwrap()
+        AdaptivePerLayerPolicy::new(config, &[spec], at(0)).unwrap()
     }
 
     #[test]
     fn a_swap_is_worth_the_waves_of_its_experts_after_the_commit() {
         let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
-        p.observe_layer(0, S, 9, &[(1, 5), (2, 9)]);
-        p.commit_swap(0, 2, 1, S, false, (0, 0));
-        p.observe_layer(0, 2 * S, 3, &[(1, 1), (2, 3), (3, 2)]);
-        assert!(p.mature_swaps(5 * S - 1, |_, _| 0).is_empty());
-        let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: S, hits_gained: 3, hits_lost: 1 };
-        assert_eq!(p.mature_swaps(5 * S, |_, _| 0), [value]);
-        assert!(p.mature_swaps(9 * S, |_, _| 0).is_empty(), "each swap is counted once");
+        p.observe_layer(0, at(S), 9, &[(1, 5), (2, 9)]);
+        p.commit_swap(0, 2, 1, at(S), false, (0, 0));
+        p.observe_layer(0, at(2 * S), 3, &[(1, 1), (2, 3), (3, 2)]);
+        assert!(p.mature_swaps(at(5 * S - 1), |_, _| 0).is_empty());
+        let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: at(S), hits_gained: 3, hits_lost: 1 };
+        assert_eq!(p.mature_swaps(at(5 * S), |_, _| 0), [value]);
+        assert!(p.mature_swaps(at(9 * S), |_, _| 0).is_empty(), "each swap is counted once");
     }
 
     #[test]
     fn deferred_watch_starts_at_ordering_tick_with_buffered_baseline() {
         let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
-        p.observe_layer(0, S, 5, &[(1, 5), (2, 9)]);
-        p.commit_swap_deferred_watch(0, 2, 1, S, false);
+        p.observe_layer(0, at(S), 5, &[(1, 5), (2, 9)]);
+        p.commit_swap_deferred_watch(0, 2, 1, at(S), false);
         assert_eq!(p.is_resident(0, 2), Some(true));
         assert_eq!(p.is_resident(0, 1), Some(false));
-        assert_eq!(p.layers[&0].experts[2].installed_ns, Some(S));
-        assert!(p.mature_swaps(10 * S, |_, _| 0).is_empty(), "watch not started yet");
-        p.start_pending_watches(11 * S, |_, e| if e == 2 { 4 } else { 1 });
-        assert!(p.mature_swaps(11 * S, |_, _| 0).is_empty(), "must wait full eval window");
-        p.observe_layer(0, 12 * S, 7, &[(2, 4 + 7), (1, 1 + 2)]);
-        assert!(p.mature_swaps(15 * S - 1, |_, _| 0).is_empty());
+        assert_eq!(p.layers[&0].experts[2].installed_ns, Some(at(S)));
+        assert!(p.mature_swaps(at(10 * S), |_, _| 0).is_empty(), "watch not started yet");
+        p.start_pending_watches(at(11 * S), |_, e| if e == 2 { 4 } else { 1 });
+        assert!(p.mature_swaps(at(11 * S), |_, _| 0).is_empty(), "must wait full eval window");
+        p.observe_layer(0, at(12 * S), 7, &[(2, 4 + 7), (1, 1 + 2)]);
+        assert!(p.mature_swaps(at(15 * S - 1), |_, _| 0).is_empty());
         let value = SwapValue {
             layer_id: 0,
             promote_expert: 2,
             evict_expert: 1,
-            committed_ns: 11 * S,
+            committed_ns: at(11 * S),
             hits_gained: 7,
             hits_lost: 2,
         };
-        assert_eq!(p.mature_swaps(15 * S, |_, _| 0), [value]);
+        assert_eq!(p.mature_swaps(at(15 * S), |_, _| 0), [value]);
     }
 
     #[test]
     fn a_constant_rate_scores_as_that_rate_and_the_short_average_has_its_weight() {
         let mut p = policy(OnlinePolicyConfig::default(), 3, 1);
         // Expert 0 at 100 waves/s throughout, expert 1 at 100/s until it stops, expert 2 at 100/s from then on.
-        let mut tick = |p: &mut AdaptivePerLayerPolicy, i: u64, busy: usize| p.observe_layer(0, i * S / 10, 10, &[(0, 10), (busy, 10)]);
+        let mut tick = |p: &mut AdaptivePerLayerPolicy, i: u64, busy: usize| p.observe_layer(0, at(i * S / 10), 10, &[(0, 10), (busy, 10)]);
         for i in 0..3000 { tick(&mut p, i, 1); }
         assert!((p.expert_score(0, 0).unwrap() - 100.0).abs() < 2.0, "{:?}", p.expert_score(0, 0));
         // After 5 s = one short time constant: 0.65 * (1 - 1/e) + 0.35 * (1 - e^(-1/12)) = 0.44 of the rate has moved.
@@ -787,11 +804,11 @@ mod value_tests {
         let (mut now, mut hot, mut cold) = (S, 1, 2);
         let mut swaps = |p: &mut AdaptivePerLayerPolicy, gained, lost| {
             for _ in 0..2 {
-                p.commit_swap(0, cold, hot, now, false, (0, 0));
-                p.observe_layer(0, now, 9, &[(cold, gained), (hot, lost)]);
+                p.commit_swap(0, cold, hot, at(now), false, (0, 0));
+                p.observe_layer(0, at(now), 9, &[(cold, gained), (hot, lost)]);
                 (hot, cold) = (cold, hot);
                 now += 4 * S;
-                p.mature_swaps(now, |_, _| 0);
+                p.mature_swaps(at(now), |_, _| 0);
             }
             (p.effective_hysteresis(), p.effective_hold_ns())
         };
@@ -810,10 +827,10 @@ mod value_tests {
             let codes: Vec<_> = (0..512u32).map(|e| ExpertCodePair { fc1_marker: e % pairs, fc2_marker: 0 }).collect();
             let specs: Vec<_> = (0..36).map(|layer_id| LayerPolicySpec { layer_id, total_experts: 512, expert_pools: codes.iter().map(|c| Some(c.uniform())).collect(),
                 initial_resident: (0..212).collect() }).collect();
-            let mut p = AdaptivePerLayerPolicy::new(OnlinePolicyConfig::default(), &specs, 0).unwrap();
-            for layer in 0..36 { p.observe_layer(layer, S, 1, &(0..512).map(|e| (e, 1 + (e as u64 * 7) % 13)).collect::<Vec<_>>()); }
+            let mut p = AdaptivePerLayerPolicy::new(OnlinePolicyConfig::default(), &specs, at(0)).unwrap();
+            for layer in 0..36 { p.observe_layer(layer, at(S), 1, &(0..512).map(|e| (e, 1 + (e as u64 * 7) % 13)).collect::<Vec<_>>()); }
             let start = std::time::Instant::now();
-            for _ in 0..200 { std::hint::black_box(p.select_swaps(S, 4, &BTreeSet::new())); }
+            for _ in 0..200 { std::hint::black_box(p.select_swaps(at(S), S, 4, &BTreeSet::new())); }
             println!("bench: {pairs} code pairs: {:.0} us per selection", start.elapsed().as_secs_f64() * 1e6 / 200.0);
         }
     }

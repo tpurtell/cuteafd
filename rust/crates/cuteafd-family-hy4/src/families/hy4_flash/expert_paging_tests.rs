@@ -1235,7 +1235,7 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
     // `static`: `online: None` is a safe no-op, without a CUDA call: every bind fails here.
     let mut static_partial = PartialExpertCache::for_online_test(device, None)?;
     fixture.configure_bind_after(&library, 0)?;
-    for at in [Boundary::Hold, Boundary::Pump, Boundary::Land, Boundary::Tick, Boundary::Idle] {
+    for at in [Boundary::Hold, Boundary::Pump, Boundary::Land, Boundary::Tick, Boundary::Idle, Boundary::Order] {
         assert!(static_partial.at_boundary(device, at)?.is_empty(), "{at:?}");
     }
     fixture.configure_bind_after(&library, -1)?;
@@ -1250,7 +1250,7 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
     fixture.configure_bind_after(&library, 0)?;
     partial.at_boundary(device, Boundary::Hold)?;
     boundary::release(partial.online_mut());
-    for at in [Boundary::Pump, Boundary::Land, Boundary::Tick, Boundary::Idle] { assert!(partial.at_boundary(device, at).is_err(), "{at:?}"); }
+    for at in [Boundary::Pump, Boundary::Land, Boundary::Tick, Boundary::Idle, Boundary::Order] { assert!(partial.at_boundary(device, at).is_err(), "{at:?}"); }
     fixture.configure_bind_after(&library, -1)?;
     let partial_cell = std::cell::RefCell::new(&mut partial);
     assert_online_land_contract(
@@ -1262,7 +1262,7 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
         || boundary::release(partial_cell.borrow_mut().online_mut()),
     )?;
     // Every error reaches `Hy4Engine::at_expert_boundary`, which ends the engine.
-    for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle] {
+    for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle, Boundary::Order] {
         partial.online_mut().unwrap().fail_next = Some("injected failure".into());
         let error = partial.at_boundary(device, failing).unwrap_err();
         assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
