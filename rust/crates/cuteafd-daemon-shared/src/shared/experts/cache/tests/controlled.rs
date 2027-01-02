@@ -383,7 +383,9 @@ fn an_idle_server_tells_which_sets_wait() -> Result<()> {
         let waits = |rig: &Rig<'_>| (rig.control.status().decode_sets_wait, rig.control.status().prefill_sets_wait);
         // Asked for before the lock, and taken over by no step.
         rig.prefill.set_wanted(rig.layer, &[0])?;
-        assert_eq!(waits(rig), (false, false), "nothing keeps it from the next step");
+        rig.driver.set_decode_on_card(rig.layer, &[u64::MAX])?;
+        assert_eq!(waits(rig), (false, false), "nothing keeps them from the next step");
+        rig.at(Boundary::Idle)?;
         rig.control.set_mode(Mode::Locked);
         rig.at(Boundary::Idle)?;
         assert_eq!(waits(rig), (false, true));
