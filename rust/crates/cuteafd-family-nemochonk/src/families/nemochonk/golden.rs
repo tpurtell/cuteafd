@@ -1072,7 +1072,7 @@ impl Drafting for Harness<'_, '_, '_> {
 
     fn hold_map(&mut self, hold: bool) -> Result<()> {
         if hold {
-            return self.adapter.at_expert_boundary(Boundary::Hold);
+            return self.adapter.at_expert_boundary(Boundary::Hold).map(drop);
         }
         self.adapter.release_expert_map();
         Ok(())

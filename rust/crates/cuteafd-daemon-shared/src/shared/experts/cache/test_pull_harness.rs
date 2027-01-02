@@ -5,7 +5,7 @@
 //! instances built via [`OnlineStepDriver::start_multi_with_pull_for_test`].
 
 use super::{
-    build_fitq2_spark_export_spec, Boundary, Fitq2LayerDeviceTarget, OnlineStepDriver,
+    build_fitq2_spark_export_spec, Boundary, Fitq2LayerDeviceTarget, Next, OnlineStepDriver,
     PullTransportClient, RepackDestOwner, SparkPoolMode,
 };
 use crate::shared::{
@@ -52,7 +52,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{
-            AtomicUsize,
+            AtomicBool, AtomicUsize,
             Ordering::{Acquire, Release},
         },
         Arc, Condvar, Mutex,
@@ -109,6 +109,8 @@ struct SingleCardRingLink {
     heads: Vec<u64>,
     card_ptr: (*mut u8, usize),
     data_done: Arc<(Mutex<usize>, Condvar)>,
+    /// While it is set no data comes: the transfer stays under way. After a second without data its ticket ends as stalled.
+    held: Arc<AtomicBool>,
 }
 
 // SAFETY: `arena` is owned by `self`, and `card_ptr` points into the host-backed `Allocation`
@@ -135,6 +137,7 @@ impl Link for SingleCardRingLink {
                     self.heads[i] = self.arena.word(STATUS, i).load(Acquire);
                 }
             }
+            Op::Data { .. } if self.held.load(Acquire) => return Ok(false),
             Op::Data { slot, bytes, card: _, offset } => {
                 let src = self.arena.bytes(slot * PIECE, bytes);
                 let (base, len) = self.card_ptr;
@@ -206,14 +209,28 @@ pub fn build_single_card_fixture_parts<'a>(
     prefix: &str,
     resident_init: &[usize],
     k_stage: usize,
-) -> Result<(
+) -> Result<SingleCardParts<'a>> {
+    single_card_parts(library, snap_dir, layer_id, prefix, resident_init, k_stage, Arc::default())
+}
+
+type SingleCardParts<'a> = (
     RoutedLayerStaging,
     Fitq2PartialCacheAdmission,
     Fitq2LayerDeviceTarget,
     Vec<Box<dyn RepackDestOwner + 'a>>,
     PullTransportClient<'a>,
     Arc<(Mutex<usize>, Condvar)>,
-)> {
+);
+
+fn single_card_parts<'a>(
+    library: &'a Arc<NativeLibrary>,
+    snap_dir: &Path,
+    layer_id: usize,
+    prefix: &str,
+    resident_init: &[usize],
+    k_stage: usize,
+    held: Arc<AtomicBool>,
+) -> Result<SingleCardParts<'a>> {
     materialize_fitq2_writer_3code(snap_dir)?;
     let view = CheckpointView::select(snap_dir, CoreView::Original)?;
     let d0 = Device { library, id: 0 };
@@ -387,6 +404,7 @@ pub fn build_single_card_fixture_parts<'a>(
         heads: vec![0; HEAD_WORDS],
         card_ptr,
         data_done: Arc::clone(&data_done),
+        held,
     };
     static STAMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let _ = STAMP_SEQ.fetch_add(1, Acquire);
@@ -423,15 +441,30 @@ pub fn build_single_card_driver<'a>(
     Stream<'a>,
     Arc<(Mutex<usize>, Condvar)>,
 )> {
+    build_held_single_card_driver(library, snap_dir, family_label, Arc::default())
+}
+
+/// [`build_single_card_driver`], whose transfers stay under way while `held` is set, for less than a second.
+pub fn build_held_single_card_driver<'a>(
+    library: &'a Arc<NativeLibrary>,
+    snap_dir: &Path,
+    family_label: &'static str,
+    held: Arc<AtomicBool>,
+) -> Result<(
+    OnlineStepDriver<'a>,
+    Stream<'a>,
+    Arc<(Mutex<usize>, Condvar)>,
+)> {
     let d0 = Device { library, id: 0 };
     let stream = Stream::new(d0)?;
-    let (staging, cache, target, owners, pull_client, data_done) = build_single_card_fixture_parts(
+    let (staging, cache, target, owners, pull_client, data_done) = single_card_parts(
         library,
         snap_dir,
         FIXTURE_LAYER_ID,
         FIXTURE_PREFIX,
         &FIXTURE_RESIDENT_INIT,
         1,
+        held,
     )?;
     let online = cache
         .online
@@ -467,12 +500,14 @@ pub fn build_single_card_driver<'a>(
 ///    and **defers** commit (`swaps_committed == 0`, `swaps_deferred_by_pin >= 1`, Ask `#455`).
 /// 4. Unpin (`end_round`) and call `land()` -> commits swap (`swaps_committed == 1`) with
 ///    `swaps_requested == 1` and `observer.buffered(layer_id, 2) == 8`.
+/// 5. Order expert `2` on a tick and serve nothing more: waiting only as [`Boundary::Idle`] says, its swap commits too, and
+///    nothing is left to wait for but a request or a ring ([`idle_until_quiet`]).
 pub fn assert_online_land_contract(
     label: &str,
     driver_telemetry: impl Fn() -> super::OnlineCacheTelemetry,
     observer: &super::WaveRouteObserver,
     data_done: &(Mutex<usize>, Condvar),
-    mut at: impl FnMut(Boundary) -> Result<()>,
+    mut at: impl FnMut(Boundary) -> Result<Next>,
     release: impl FnOnce(),
 ) -> Result<()> {
     at(Boundary::Hold)?;
@@ -512,5 +547,46 @@ pub fn assert_online_land_contract(
         observer.buffered(FIXTURE_LAYER_ID, FIXTURE_OTHER_COLD_EXPERT) == 8,
         "{label}: unpinned land must not drain buffered decode route deltas"
     );
+
+    // Expert 3 is now the fixture's only resident (its second slot is the spare one). The policy holds it for 2 s, and replaces it
+    // only by an expert that is used clearly more.
+    seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_OTHER_COLD_EXPERT as u32, 24);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let t2 = loop {
+        at(Boundary::Tick)?;
+        let t = driver_telemetry();
+        if t.swaps_requested > 1 || Instant::now() >= deadline { break t; }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    ensure!((t2.swaps_requested, t2.swaps_committed) == (2, 1), "{label}: the tick must order the second swap, got {t2:?}");
+    seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_RESIDENT_INIT[0] as u32, 8);
+    idle_until_quiet(|| at(Boundary::Idle), || driver_telemetry().swaps_committed == 2)?;
+    let t3 = driver_telemetry();
+    ensure!((t3.swaps_requested, t3.swaps_committed) == (2, 2), "{label}: idle must commit what was ordered and order nothing, got {t3:?}");
+    ensure!(
+        observer.buffered(FIXTURE_LAYER_ID, FIXTURE_RESIDENT_INIT[0]) == 8,
+        "{label}: idle must not drain buffered decode route deltas"
+    );
     Ok(())
+}
+
+/// What the scheduler does without a request: comes back when the [`Next`] of the last boundary says so, for 5 s at most, until
+/// `committed` and no ring comes for 50 ms. How many boundaries it took. Before `committed` a wait without a timer ends by a ring
+/// alone: a slow transfer is waited for, and one whose end doesn't ring is an error.
+pub fn idle_until_quiet(mut idle: impl FnMut() -> Result<Next>, committed: impl Fn() -> bool) -> Result<usize> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for boundaries in 1.. {
+        let next = idle()?;
+        let wake = next.wake.context("an online map has no ring")?;
+        let done = committed();
+        let quiet = if done { Duration::from_millis(50) } else { deadline.saturating_duration_since(Instant::now()) };
+        let rang = runtime.block_on(async { tokio::time::timeout(next.again.unwrap_or(quiet), wake.notified()).await.is_ok() });
+        if !rang && next.again.is_none() {
+            ensure!(done, "no ring, and not committed after {boundaries} idle boundaries");
+            return Ok(boundaries);
+        }
+        ensure!(Instant::now() < deadline, "still busy after {boundaries} idle boundaries");
+    }
+    unreachable!()
 }

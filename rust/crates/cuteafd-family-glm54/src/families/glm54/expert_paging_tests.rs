@@ -1078,7 +1078,7 @@ fn glm54_expert_boundaries_cover_on_static_off_and_errors() -> Result<()> {
     };
 
     for (mode, failing) in [(None, Boundary::Land), (Some("static"), Boundary::Land), (Some("on"), Boundary::Land),
-        (Some("on"), Boundary::Pump), (Some("on"), Boundary::Tick)] {
+        (Some("on"), Boundary::Pump), (Some("on"), Boundary::Tick), (Some("on"), Boundary::Idle)] {
         let (_fixture, library, deployment) = make_parts(mode)?;
         let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
         let ids = deployment.args.devices();
@@ -1136,6 +1136,7 @@ fn glm54_expert_boundaries_cover_on_static_off_and_errors() -> Result<()> {
         let _ = cfg;
         if mode != Some("on") {
             backend.at_expert_boundary(failing)?;
+            assert!(backend.at_expert_boundary(Boundary::Idle)?.is_empty());
             assert!(backend.online_expert_cache_telemetry().is_none());
             continue;
         }

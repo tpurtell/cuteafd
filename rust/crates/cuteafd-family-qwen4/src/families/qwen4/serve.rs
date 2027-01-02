@@ -26,7 +26,7 @@
 use super::engine::{Qwen4Engine, DECODE_ROWS};
 use super::prefix::Qwen4Prefix;
 use super::open;
-use crate::shared::{console, experts::cache::Boundary, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
+use crate::shared::{console, experts::cache::{Boundary, Next}, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
     prefill_share::DecodeShareArgs};
 pub use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_ffi::memory_ledger::physical_observation::Scope;
@@ -757,7 +757,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
             super::speculate::accept(self.engine, verified, speculative)
         }
     }
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> { self.engine.at_expert_boundary(at) }
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> { self.engine.at_expert_boundary(at) }
     fn release_expert_map(&self) { self.engine.release_expert_map(); }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()
@@ -985,7 +985,7 @@ mod verify_row_shape_tests {
     #[test]
     fn qwen4_expert_boundaries_cover_off_static_and_on() -> Result<()> {
         use crate::shared::experts::cache::Boundary;
-        [Boundary::Land, Boundary::Pump, Boundary::Tick].into_iter().try_for_each(expert_boundaries)
+        [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle].into_iter().try_for_each(expert_boundaries)
     }
 
     /// An error at `failing` ends the engine.
@@ -1052,6 +1052,7 @@ mod verify_row_shape_tests {
 
         // `off`: no partial cache.
         Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Land)?;
+        assert!(Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Idle)?.is_empty());
 
         // `static`: partial cache with `online: None`.
         engine.set_experts(Experts::Hybrid(HybridExperts {
@@ -1059,6 +1060,7 @@ mod verify_row_shape_tests {
             local: None, local_layers: Vec::new(), transport: Vec::new(), mtp: None, terminal: None,
         }));
         Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Land)?;
+        assert!(Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Idle)?.is_empty());
 
         // `on`: a live driver.
         let snap = tempfile::tempdir()?;

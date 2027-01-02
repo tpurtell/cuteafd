@@ -2554,7 +2554,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
                 }
                 assert_eq!(moved(), before, "{mode}: the prefill lands by itself");
                 // Behind every prefill, as the scheduler does.
-                rig.backend.at_expert_boundary(Boundary::Land)
+                rig.backend.at_expert_boundary(Boundary::Land).map(drop)
             };
             if mode == "device_pinned" {
                 rig.backend.at_expert_boundary(Boundary::Hold)?;
@@ -2648,7 +2648,8 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             }
 
             // An error at any boundary ends the backend.
-            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, _ => Boundary::Tick };
+            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, "device_pinned" => Boundary::Idle, _ => Boundary::Tick };
+            assert!(rig.backend.at_expert_boundary(Boundary::Idle)?.wake.is_some(), "{mode}: an idle server waits for its transfers");
             rig.backend.host().online_expert_cache_mut().unwrap().fail_next = Some("injected failure".into());
             let err = rig.backend.at_expert_boundary(failing).unwrap_err().to_string();
             assert!(err.contains("injected failure"), "{failing:?}: {err}");

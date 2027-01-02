@@ -33,7 +33,7 @@ pub mod route_observer;
 pub mod test_pull_harness;
 pub mod trace;
 
-pub use boundary::Boundary;
+pub use boundary::{Boundary, Next};
 pub use driver::{CardStepStreams, ExpertMapState, OnlineStepDriver, MAX_CARD_READER_STREAMS};
 pub use epoch::{
     CardTransferState, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,
@@ -67,6 +67,11 @@ use cuteafd_loader_placement::formats::fitq2::routed_shard;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How soon an idle server looks again at a repack that is running: its end does not ring. One takes about 50 us, and the
+/// scheduler's timer counts in milliseconds.
+const REPACK_LOOK: Duration = Duration::from_millis(1);
 
 /// Default timeout before an unresolved `State::Cancelling` staging slot is permanently
 /// quarantined (`5.5 s`, safely above `#1518`'s `LINK_DEADLINE_NS = 5.0 s`).
@@ -1623,6 +1628,17 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     {
         let allow_commit = !self.is_map_pinned();
         self.tick_inner(now_ns, None, is_step_complete, allow_commit, false)
+    }
+
+    /// When to land again although no transfer has ended: for a repack that runs, and when the quarantine of a cancelled transfer
+    /// is due. `None` if the transfers under way all ring, or there are none.
+    pub fn land_again(&self, now_ns: u64) -> Option<Duration> {
+        self.slot_transfers.iter().flatten().flat_map(|transfer| &transfer.cards).filter_map(|card| match *card {
+            CardTransferState::Repacking { .. } | CardTransferState::AbortingRepack { .. } => Some(REPACK_LOOK),
+            CardTransferState::Cancelling { since_ns, .. } =>
+                Some(Duration::from_nanos((since_ns + self.cancelling_quarantine_ns).saturating_sub(now_ns)).max(REPACK_LOOK)),
+            _ => None,
+        }).min()
     }
 
     /// Adds drained route deltas to the counts. Nothing is decided or moved here.

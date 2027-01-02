@@ -1,9 +1,12 @@
-//! What a step, a drafting round and a prefill do with the online expert map at their boundaries, once for all families.
+//! What a step, a drafting round, a prefill and an idle server do with the online expert map at their boundaries, once for all
+//! families.
 //!
 //! The shared scheduler decides when. A family only lends its [`OnlineStepDriver`], inside the guard that stops its engine
 //! after an error: [`Backend::at_expert_boundary`](crate::shared::qwen::scheduler::Backend::at_expert_boundary).
 use super::OnlineStepDriver;
 use anyhow::Result;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -16,20 +19,38 @@ pub enum Boundary {
     Land,
     /// A decode step has ended: what was used is counted, finished moves are committed, and new ones are chosen.
     Tick,
+    /// No request is served: as [`Self::Land`], and the [`Next`] says when to come back.
+    Idle,
+}
+
+/// What a scheduler that serves no request waits for besides the next one. Empty after every boundary but [`Boundary::Idle`],
+/// and for a launch whose map does not change: then it waits for a request alone.
+#[derive(Debug, Clone, Default)]
+pub struct Next {
+    /// Rings when a transfer has ended, and keeps one ring for a wait that begins later.
+    pub wake: Option<Arc<Notify>>,
+    /// Come back after this time at the latest: something is under way whose end does not ring. `None` once nothing is.
+    pub again: Option<Duration>,
+}
+
+impl Next {
+    /// Only a request ends the wait.
+    pub fn is_empty(&self) -> bool { self.wake.is_none() && self.again.is_none() }
 }
 
 impl Boundary {
     /// `None` is a launch whose map does not change while it runs. Nothing here waits for a card or a transfer. While the map
     /// is held, commits wait for the first boundary after its release.
-    pub fn run(self, map: Option<&mut OnlineStepDriver<'_>>) -> Result<()> {
-        let Some(map) = map else { return Ok(()) };
+    pub fn run(self, map: Option<&mut OnlineStepDriver<'_>>) -> Result<Next> {
+        let Some(map) = map else { return Ok(Next::default()) };
         match self {
             Self::Hold => { map.begin_spec_round(); }
             Self::Pump => { map.pump_transfers()?; }
             Self::Land => { map.land_transfers()?; }
             Self::Tick => { map.tick()?; }
+            Self::Idle => return map.idle(),
         }
-        Ok(())
+        Ok(Next::default())
     }
 }
 

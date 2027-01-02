@@ -15,7 +15,7 @@ use super::engine::{with_retirement, GlmfEngine, GlmfPlacement, UNIT_ROWS};
 use super::prefix::{GlmfPrefix, PrefixMarks};
 use super::Opened;
 use crate::shared::console;
-use crate::shared::experts::cache::{boundary, Boundary};
+use crate::shared::experts::cache::{boundary, Boundary, Next};
 use crate::shared::prefill_share::DecodeShareArgs;
 use crate::shared::prefix::{HostCopyEngine, PrefixArgs, Toggle};
 use crate::shared::probe;
@@ -1737,7 +1737,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         Ok(())
     }
 
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         self.guard_step_consumer(|| self.engine.with_expert_map(|map| at.run(map)))
     }
 
@@ -2324,16 +2324,18 @@ mod scheduler_contract_tests {
 
         // `off`: `static_partial == None`.
         let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
-        GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
-            .at_expert_boundary(Boundary::Land)?;
+        let backend = GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()));
+        backend.at_expert_boundary(Boundary::Land)?;
+        assert!(backend.at_expert_boundary(Boundary::Idle)?.is_empty());
 
         // `static`: `static_partial` with `online: None`.
         engine.install_test_static_partial(device, None)?;
-        GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
-            .at_expert_boundary(Boundary::Land)?;
+        let backend = GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()));
+        backend.at_expert_boundary(Boundary::Land)?;
+        assert!(backend.at_expert_boundary(Boundary::Idle)?.is_empty());
 
         // `on`: a live driver, and an engine that an error at any boundary ends.
-        for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick] {
+        for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle] {
             let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
             let snap = tempfile::tempdir()?;
             let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;

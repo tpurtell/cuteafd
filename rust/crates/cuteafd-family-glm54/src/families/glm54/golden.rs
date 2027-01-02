@@ -347,7 +347,7 @@ impl Drafting for Mounted<'_, '_> {
     }
 
     fn hold_map(&mut self, hold: bool) -> Result<()> {
-        if hold { return self.backend.at_expert_boundary(Boundary::Hold); }
+        if hold { return self.backend.at_expert_boundary(Boundary::Hold).map(drop); }
         self.backend.release_expert_map();
         Ok(())
     }

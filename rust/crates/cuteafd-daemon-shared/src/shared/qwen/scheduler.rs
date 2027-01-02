@@ -7,7 +7,7 @@ use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, EncoderClient, MediaKeys, RequestMedia};
 use cuteafd_ffi::NativeLibrary;
-use crate::shared::{experts::cache::Boundary, prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
+use crate::shared::{experts::cache::{Boundary, Next}, prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
 use std::{cell::RefCell, path::Path};
 
 #[derive(Debug, Clone, Copy)]
@@ -344,8 +344,8 @@ pub trait Backend<'a> {
     fn accept(&self, verified: &mut [Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()>;
     /// Runs `at` on the online expert map, inside the guard that stops the engine after an error: `at.run(map)`, where `map`
-    /// is `None` if the launch has no such map. The scheduler alone says when.
-    fn at_expert_boundary(&self, _at: Boundary) -> Result<()> { Ok(()) }
+    /// is `None` if the launch has no such map. The scheduler alone says when. Only [`Boundary::Idle`] has something to wait for.
+    fn at_expert_boundary(&self, _at: Boundary) -> Result<Next> { Ok(Next::default()) }
     /// [`boundary::release`](crate::shared::experts::cache::boundary::release) on the same map, without the guard: a round that
     /// failed lets go too.
     fn release_expert_map(&self) {}
@@ -1219,6 +1219,69 @@ mod verify_tests {
     }
 }
 
+/// What ended the wait of a scheduler that serves no request.
+#[derive(Debug, PartialEq)]
+enum IdleEvent<T> {
+    /// `None` once every sender is gone.
+    Job(Option<T>),
+    Stopped,
+    Elastic,
+    Experts,
+}
+
+/// What a scheduler that serves no request waits for besides the next one. An arm that is absent never ends the wait.
+#[derive(Default)]
+struct IdleArms<'w> {
+    /// The elastic KV pool's ring, and how often it wants to be polled without one.
+    elastic: Option<(&'w tokio::sync::Notify, Duration)>,
+    /// A sidecar's stop signal.
+    stop: Option<(&'w std::sync::atomic::AtomicBool, &'w tokio::sync::Notify)>,
+    /// The online expert map.
+    experts: Next,
+}
+
+impl IdleArms<'_> {
+    fn only_a_request(&self) -> bool { self.elastic.is_none() && self.stop.is_none() && self.experts.is_empty() }
+
+    /// A request goes before everything that rings at the same time; only a stop that was signalled before the wait goes before
+    /// it. A ring that loses is kept for the next wait.
+    async fn wait<T>(&self, receive: &mut tokio::sync::mpsc::Receiver<T>) -> IdleEvent<T> {
+        async fn after(time: Option<Duration>) {
+            match time {
+                Some(time) => tokio::time::sleep(time).await,
+                None => std::future::pending().await,
+            }
+        }
+        let never = tokio::sync::Notify::new();
+        let stopped = self.stop.map_or(&never, |(_, notify)| notify).notified();
+        tokio::pin!(stopped);
+        if let Some((flag, _)) = self.stop {
+            stopped.as_mut().enable();
+            #[cfg(test)]
+            TEST_STOP_WAIT_HOOKS.with(|cell| {
+                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_enabled.take()) {
+                    cb();
+                }
+            });
+            if flag.load(std::sync::atomic::Ordering::Acquire) { return IdleEvent::Stopped; }
+        }
+        let event = async {
+            tokio::select! {
+                biased;
+                job = receive.recv() => IdleEvent::Job(job),
+                _ = stopped => IdleEvent::Stopped,
+                _ = self.elastic.map_or(&never, |(wakeup, _)| wakeup).notified() => IdleEvent::Elastic,
+                _ = self.experts.wake.as_deref().unwrap_or(&never).notified() => IdleEvent::Experts,
+                _ = after(self.elastic.map(|(_, every)| every)) => IdleEvent::Elastic,
+                _ = after(self.experts.again) => IdleEvent::Experts,
+            }
+        };
+        #[cfg(test)]
+        let event = await_with_pending_handshake(event);
+        event.await
+    }
+}
+
 /// Serving statistics for `/v1/stats`.
 /// While the scheduler is busy, `/v1/stats` is rebuilt when an admission, retirement or stall
 /// changes its request counts and otherwise at most every [`PUBLISH_INTERVAL`]: building it
@@ -1311,7 +1374,7 @@ mod readiness_tests {
         assert_eq!(schedule.matches("engine.poll_idle()").count(), 1);
         let (before_wait, idle) = schedule.split_once("let job = if !busy && media.is_empty() {").unwrap();
         assert!(before_wait.contains("publish(stats, requests, generated_total,"));
-        let idle = idle.split_once("} else {").unwrap().0;
+        let idle = idle.split_once("receive.try_recv()").unwrap().0;
         assert!(idle.split_once("engine.poll_idle()?;").unwrap().1.contains("turn.receive("));
     }
 
@@ -1339,7 +1402,7 @@ mod readiness_tests {
             schedule.matches("engine.poll_elastic_vmm(cache, family)?").count() >= 3,
             "scheduler must poll elastic VMM both in busy step loop and inside idle select loop"
         );
-        assert!(schedule.contains("wakeup.notified() => IdleEvent::ElasticWake"));
+        assert!(schedule.contains("elastic: elastic_wakeup.as_deref().map("));
         assert!(schedule.contains("let shutdown_result = engine.shutdown_elastic_vmm(cache, family);"));
         assert!(schedule.contains("run_result.and(shutdown_result)"));
         assert!(schedule.contains("PrefillFailure::Evicted"));
@@ -1352,7 +1415,7 @@ mod readiness_tests {
             .build()?;
         let (wake_tx, mut wake_rx) = sidecar_wake_channel();
         let wakeup = wake_rx.wakeup_notify();
-        let (_req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let (_req_tx, mut req_rx) = tokio::sync::mpsc::channel::<u32>(1);
         let turn = SchedulerMedia::new(None)?;
 
         let worker = std::thread::spawn(move || {
@@ -1361,22 +1424,13 @@ mod readiness_tests {
             rx.blocking_recv().expect("wake reply")
         });
 
-        enum Event {
-            Req(Option<u32>),
-            Wake,
-        }
+        let arms = IdleArms { elastic: Some((&*wakeup, Duration::from_secs(60))), ..Default::default() };
         let started = Instant::now();
         let ev = turn.receive_select(&runtime, async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::select! {
-                    r = req_rx.recv() => Event::Req(r),
-                    _ = wakeup.notified() => Event::Wake,
-                }
-            })
-            .await
+            tokio::time::timeout(Duration::from_secs(2), arms.wait(&mut req_rx)).await
         })?;
         let ev = ev.expect("idle receive_select timed out waiting for SidecarWakeChannel wakeup");
-        assert!(matches!(ev, Event::Wake), "idle receive_select must wake on SidecarWakeChannel");
+        assert_eq!(ev, IdleEvent::Elastic, "idle receive_select must wake on SidecarWakeChannel");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "idle wake took too long: {:?}",
@@ -2004,7 +2058,7 @@ fn prefill_group_with_kv_tier<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix
     });
     let result = match result {
         Ok(ok) => match engine.at_expert_boundary(Boundary::Land) {
-            Ok(()) => Ok(ok),
+            Ok(_) => Ok(ok),
             Err(error) => Err(error),
         },
         err => err,
@@ -3441,86 +3495,35 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         }
                         let job = if !busy && media.is_empty() {
                             engine.poll_idle()?;
-                            let received = match (&elastic_wakeup, &elastic_stop_signal) {
-                                (Some(wakeup), _) => {
-                                    enum IdleEvent {
-                                        Job(Option<NativeRequest>),
-                                        ElasticWake,
-                                        IdleTick,
-                                    }
-                                    loop {
+                            let received = loop {
+                                if elastic_wakeup.is_some() { engine.poll_elastic_vmm(cache, family)?; }
+                                // A request that is here already goes first, and a server that ends moves nothing more: an error there
+                                // would make a failure of it.
+                                let ends = receive.is_closed() || elastic_stop_signal.as_ref()
+                                    .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
+                                let experts = if receive.is_empty() && !ends { engine.at_expert_boundary(Boundary::Idle)? } else { Next::default() };
+                                let arms = IdleArms {
+                                    elastic: elastic_wakeup.as_deref().map(|wakeup| (wakeup, elastic_idle_interval.unwrap_or(Duration::from_secs(1)))),
+                                    stop: elastic_stop_signal.as_ref().map(|(flag, notify)| (&**flag, &**notify)),
+                                    experts,
+                                };
+                                let mut wait = || match arms.only_a_request() {
+                                    true => turn.receive(&runtime, receive).map(IdleEvent::Job),
+                                    false => turn.receive_select(&runtime, arms.wait(receive)),
+                                };
+                                let event = match console::is_sidecar_scope() {
+                                    true => wait()?,
+                                    false => crate::shared::phase_stats::GLOBAL.time_idle_wait(wait)?,
+                                };
+                                match event {
+                                    IdleEvent::Job(job) => break job,
+                                    IdleEvent::Stopped => break None,
+                                    IdleEvent::Elastic => {
                                         engine.poll_elastic_vmm(cache, family)?;
-                                        let tick = elastic_idle_interval.unwrap_or(Duration::from_secs(1));
-                                        let mut wait = || {
-                                            turn.receive_select(&runtime, async {
-                                                tokio::select! {
-                                                    job = receive.recv() => IdleEvent::Job(job),
-                                                    _ = wakeup.notified() => IdleEvent::ElasticWake,
-                                                    _ = tokio::time::sleep(tick) => IdleEvent::IdleTick,
-                                                }
-                                            })
-                                        };
-                                        let event = match console::is_sidecar_scope() {
-                                            true => wait()?,
-                                            false => crate::shared::phase_stats::GLOBAL.time_idle_wait(wait)?,
-                                        };
-                                        match event {
-                                            IdleEvent::Job(opt) => break opt,
-                                            IdleEvent::ElasticWake | IdleEvent::IdleTick => {
-                                                engine.poll_elastic_vmm(cache, family)?;
-                                                cache.tick();
-                                            }
-                                        }
+                                        cache.tick();
                                     }
+                                    IdleEvent::Experts => {}
                                 }
-                                (None, Some((stop_flag, stop_notify))) => {
-                                    enum StopWait {
-                                        Job(Option<NativeRequest>),
-                                        Stopped,
-                                    }
-                                    let mut wait = || {
-                                        turn.receive_select(&runtime, async {
-                                            let notified = stop_notify.notified();
-                                            tokio::pin!(notified);
-                                            notified.as_mut().enable();
-                                            #[cfg(test)]
-                                            TEST_STOP_WAIT_HOOKS.with(|cell| {
-                                                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_enabled.take()) {
-                                                    cb();
-                                                }
-                                            });
-                                            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                                return StopWait::Stopped;
-                                            }
-                                            let select_fut = async {
-                                                tokio::select! {
-                                                    job = receive.recv() => StopWait::Job(job),
-                                                    _ = notified => StopWait::Stopped,
-                                                }
-                                            };
-                                            #[cfg(not(test))]
-                                            {
-                                                select_fut.await
-                                            }
-                                            #[cfg(test)]
-                                            {
-                                                await_with_pending_handshake(select_fut).await
-                                            }
-                                        })
-                                    };
-                                    let ev = match console::is_sidecar_scope() {
-                                        true => wait()?,
-                                        false => crate::shared::phase_stats::GLOBAL.time_idle_wait(wait)?,
-                                    };
-                                    match ev {
-                                        StopWait::Job(opt) => opt,
-                                        StopWait::Stopped => None,
-                                    }
-                                }
-                                (None, None) => match console::is_sidecar_scope() {
-                                    true => turn.receive(&runtime, receive)?,
-                                    false => crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(&runtime, receive))?,
-                                },
                             };
                             match received {
                                 Some(job) => job,
@@ -4316,7 +4319,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 });
                 let result = if !decode && matches!(result, Ok(Ok(()))) {
                     match engine.at_expert_boundary(Boundary::Land) {
-                        Ok(()) => result,
+                        Ok(_) => result,
                         Err(error) => Err(error),
                     }
                 } else {
@@ -6407,6 +6410,8 @@ mod media_bypass_tests {
     /// 3. Once the encoder finishes, all 16 queued media requests complete cleanly.
     #[test]
     fn plain_text_bypasses_full_media_queue_while_media_17_gets_queue_full() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -6551,6 +6556,8 @@ mod media_bypass_tests {
     /// plain-text requests all clean up with zero leaks and zero bare EOFs.
     #[test]
     fn plain_text_bypass_cancellation_drop_and_shutdown_cleanup() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let dir = super::testing::byte_tokenizer();
 
@@ -6808,6 +6815,8 @@ mod media_bypass_tests {
     /// arriving plain-text request in `receive`.
     #[test]
     fn ready_media_request_retains_priority_over_incoming_plain_text() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -6928,6 +6937,8 @@ mod media_bypass_tests {
     /// shared-start producer even while 16 pending media requests fill `media`.
     #[test]
     fn plain_text_bypass_preserves_shared_start_follower_coalescing() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -9131,8 +9142,12 @@ mod probed_decode_tests {
         family_drops: Arc<std::sync::atomic::AtomicUsize>,
         on_prefill: Box<dyn Fn() -> Result<()>>,
         on_decode: Box<dyn Fn() -> Result<()>>,
-        on_poll_idle: Option<Box<dyn Fn() -> Result<()>>>,
+        on_poll_idle: Option<Box<dyn Fn() -> Result<()> + 'a>>,
         stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>,
+        /// The ring of an elastic KV pool, and what a poll of the pool does.
+        elastic: Option<(Arc<tokio::sync::Notify>, Box<dyn Fn()>)>,
+        /// The online expert map; `None` is a launch without one.
+        expert_map: Option<Box<dyn Fn(Boundary) -> Result<Next> + 'a>>,
     }
 
     const SIDECAR_VOCAB: usize = 256;
@@ -9233,6 +9248,15 @@ mod probed_decode_tests {
         ) -> Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)> {
             self.stop_signal.clone()
         }
+        fn elastic_vmm_wakeup(&self) -> Option<Arc<tokio::sync::Notify>> { self.elastic.as_ref().map(|(wakeup, _)| Arc::clone(wakeup)) }
+        fn elastic_vmm_idle_poll_interval(&self) -> Option<Duration> { Some(Duration::from_secs(60)) }
+        fn poll_elastic_vmm(&self, _: &mut PrefixCache<HostCopyEngine<'a>, ()>, _: &SidecarFixtureFamily<'a>) -> Result<()> {
+            if let Some((_, poll)) = &self.elastic { poll(); }
+            Ok(())
+        }
+        fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
+            self.expert_map.as_ref().map_or_else(|| Ok(Next::default()), |map| map(at))
+        }
     }
 
     use super::testing::native_request as make_native_request;
@@ -9289,6 +9313,8 @@ mod probed_decode_tests {
             }),
             on_poll_idle: None,
             stop_signal: None,
+            elastic: None,
+            expert_map: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let mut media = MediaAdmission::new(
@@ -9410,6 +9436,8 @@ mod probed_decode_tests {
                 on_decode: Box::new(|| Ok(())),
                 on_poll_idle: None,
                 stop_signal: None,
+                elastic: None,
+                expert_map: None,
             };
             let stats = Mutex::new(serde_json::Value::Null);
             let mut media = MediaAdmission::new(
@@ -9494,6 +9522,8 @@ mod probed_decode_tests {
                         on_decode: Box::new(|| Ok(())),
                         on_poll_idle: None,
                         stop_signal: None,
+                        elastic: None,
+                        expert_map: None,
                     };
                     let stats = Mutex::new(serde_json::Value::Null);
                     let mut media = MediaAdmission::new(
@@ -9616,6 +9646,8 @@ mod probed_decode_tests {
             }),
             on_poll_idle: None,
             stop_signal: None,
+            elastic: None,
+            expert_map: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let health = crate::shared::api::EngineHealth::new();
@@ -9778,6 +9810,8 @@ mod probed_decode_tests {
             on_decode: Box::new(|| Ok(())),
             on_poll_idle: None,
             stop_signal: None,
+            elastic: None,
+            expert_map: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let health = crate::shared::api::EngineHealth::new();
@@ -9950,6 +9984,8 @@ mod probed_decode_tests {
                             on_decode: Box::new(|| Ok(())),
                             on_poll_idle,
                             stop_signal: Some((sf_worker, sn_worker)),
+                            elastic: None,
+                            expert_map: None,
                         };
                         let stats = Mutex::new(serde_json::Value::Null);
                         let mut media = MediaAdmission::new(
@@ -10083,6 +10119,311 @@ mod probed_decode_tests {
         Ok(())
     }
 
+    /// What a scheduler without a request did, in order.
+    type Happened = std::sync::mpsc::Receiver<&'static str>;
+
+    /// Waits for the next thing to happen; five seconds without one is a failure.
+    #[track_caller]
+    fn next_event(happened: &Happened) -> &'static str {
+        happened.recv_timeout(Duration::from_secs(5)).expect("the scheduler sleeps on")
+    }
+
+    #[track_caller]
+    fn assert_silent(happened: &Happened, when: &str) {
+        let more: Vec<_> = std::iter::from_fn(|| happened.recv_timeout(Duration::from_millis(200)).ok()).take(8).collect();
+        assert!(more.is_empty(), "{when}: {more:?}");
+    }
+
+    /// Serves `receive` on this thread until its senders are gone, and tells `events` about prefills, decode steps, idle polls and
+    /// polls of the elastic pool. What the expert map does is the caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_fixture<'a>(library: &'a NativeLibrary, receive: &mut mpsc::Receiver<NativeRequest>, events: &std::sync::mpsc::Sender<&'static str>,
+        stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>, elastic: Option<Arc<tokio::sync::Notify>>,
+        turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>, expert_map: Option<Box<dyn Fn(Boundary) -> Result<Next> + 'a>>) -> Result<()> {
+        serve_fixture_ending(library, receive, events, stop_signal, elastic, turn, expert_map, Box::new(|| {}))
+    }
+
+    /// [`serve_fixture`], which calls `at_poll` in every `poll_idle`.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_fixture_ending<'a>(library: &'a NativeLibrary, receive: &mut mpsc::Receiver<NativeRequest>, events: &std::sync::mpsc::Sender<&'static str>,
+        stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>, elastic: Option<Arc<tokio::sync::Notify>>,
+        turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>, expert_map: Option<Box<dyn Fn(Boundary) -> Result<Next> + 'a>>,
+        at_poll: Box<dyn Fn() + 'a>) -> Result<()> {
+        let device = Device { library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/idle-head"))?;
+        let tell = |what: &'static str| { let events = events.clone(); move || { let _ = events.send(what); } };
+        let (prefill, decode, idle, poll) = (tell("prefill"), tell("decode"), tell("poll_idle"), tell("elastic"));
+        let backend = SidecarFixtureBackend {
+            library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops: Arc::default(),
+            on_prefill: Box::new(move || { prefill(); Ok(()) }),
+            on_decode: Box::new(move || { decode(); Ok(()) }),
+            on_poll_idle: Some(Box::new(move || { idle(); at_poll(); Ok(()) })),
+            stop_signal,
+            elastic: elastic.map(|wakeup| (wakeup, Box::new(poll) as Box<dyn Fn()>)),
+            expert_map,
+        };
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut media = MediaAdmission::new(cuteafd_engine::media::EmbeddingCache::new(0), crate::shared::qwen::Encoder::Off, 4);
+        let _health_guard = crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+        schedule(&backend, dir.path(), receive, &Mutex::new(serde_json::Value::Null), 1, Drafts::None, DraftLength::default(), vec![],
+            DecodeShareArgs { decode_share: 0.2 }, &PrefixArgs::sidecar_device_only(1), LoopAbortConfig::default(), SelectPlacement::Host,
+            &mut media, None, turn, || Ok(()))
+    }
+
+    /// With the lock of the tests that install a process-wide GPU turn: a scheduler without one of its own would take it.
+    fn idle_fixture() -> Result<(std::sync::MutexGuard<'static, ()>, Fixture, Arc<NativeLibrary>)> {
+        let turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        Ok((turns, fixture, library))
+    }
+
+    /// A launch without an online expert map sleeps as it always did: once idle it does nothing at all until the next request, the
+    /// pool's ring or the stop signal. This test also passes with the three separate waits the scheduler had before #1778.
+    #[test]
+    fn an_idle_server_without_an_online_map_waits_as_before() -> Result<()> {
+        for launch in ["plain", "paired", "stop signal", "elastic"] {
+            let (_turns, _fixture, library) = idle_fixture()?;
+            let stop = (launch == "stop signal").then(|| (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new())));
+            let ring = (launch == "elastic").then(|| Arc::new(tokio::sync::Notify::new()));
+            let turn = (launch == "paired").then(|| Arc::new(crate::shared::gpu_turn::GpuTurn::new()));
+            let (events, happened) = std::sync::mpsc::channel();
+            let (tx, mut rx) = mpsc::channel(4);
+            std::thread::scope(|scope| {
+                // Dropped first if an assertion fails: then the server ends, too.
+                let tx = tx;
+                let server = scope.spawn({
+                    let (stop, ring, library) = (stop.clone(), ring.clone(), &library);
+                    move || serve_fixture(library, &mut rx, &events, stop, ring, turn, None)
+                });
+                // The pool is also polled before every admission and step, as often as the loop comes round.
+                let served = |expected: &[&str]| for what in expected {
+                    let mut event = next_event(&happened);
+                    while event == "elastic" && *what != "elastic" { event = next_event(&happened); }
+                    assert_eq!(event, *what, "{launch}");
+                };
+                let polls_end = || if launch == "elastic" { assert_eq!(next_event(&happened), "elastic"); };
+                served(&["poll_idle"]);
+                polls_end();
+                assert_silent(&happened, launch);
+                for _ in 0..2 {
+                    let (request, _reply) = make_native_request("a", 2);
+                    tx.blocking_send(request).unwrap();
+                    served(&["prefill", "decode", "poll_idle"]);
+                    polls_end();
+                    assert_silent(&happened, launch);
+                }
+                if let Some(ring) = &ring {
+                    // One ring, one service: at once, and again before it sleeps.
+                    ring.notify_one();
+                    served(&["elastic", "elastic"]);
+                    assert_silent(&happened, launch);
+                }
+                if let Some((flag, notify)) = &stop {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    notify.notify_waiters();
+                    server.join().unwrap().unwrap();
+                    assert!(!tx.is_closed() || happened.try_recv().is_err(), "{launch}: nothing after the stop");
+                } else {
+                    drop(tx);
+                    server.join().unwrap().unwrap();
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// The last decode step has ordered a swap, and no request follows. The transfer's end wakes the server, it lands, comes back for
+    /// the repack, commits, and is silent. The next request is served as ever.
+    #[test]
+    fn an_idle_server_lands_what_was_ordered_and_is_silent() -> Result<()> {
+        use crate::shared::experts::cache::test_pull_harness::{build_held_single_card_driver, seed_masked_misses, FIXTURE_COLD_EXPERT, FIXTURE_LAYER_ID};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        for paired in [false, true] {
+            let (_turns, _fixture, library) = idle_fixture()?;
+            let turn = paired.then(|| Arc::new(crate::shared::gpu_turn::GpuTurn::new()));
+            let (held, committed) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+            let (events, happened) = std::sync::mpsc::channel();
+            let (asleep, sleeps) = std::sync::mpsc::channel();
+            let (tx, mut rx) = mpsc::channel(4);
+            std::thread::scope(|scope| {
+                let tx = tx;
+                let server = scope.spawn({
+                    let (library, held, committed) = (&library, Arc::clone(&held), Arc::clone(&committed));
+                    move || -> Result<()> {
+                        let snapshot = tempfile::tempdir()?;
+                        let (driver, _stream, _) = build_held_single_card_driver(library, snapshot.path(), "qwen4", held)?;
+                        let observer = driver.observer();
+                        let (driver, ordered) = (RefCell::new(driver), Cell::new(false));
+                        TEST_STOP_WAIT_HOOKS.with(|cell| *cell.borrow_mut() = Some(TestStopWaitHooks {
+                            on_enabled: None,
+                            on_pending: Some(Box::new(move || { let _ = asleep.send(()); })),
+                        }));
+                        let idle = events.clone();
+                        let map = |at: Boundary| {
+                            let mut driver = driver.borrow_mut();
+                            if at == Boundary::Idle {
+                                let _ = idle.send("idle");
+                                if !ordered.replace(true) {
+                                    seed_masked_misses(&observer, FIXTURE_LAYER_ID, FIXTURE_COLD_EXPERT as u32, 8);
+                                    driver.tick()?;
+                                }
+                            }
+                            let next = at.run(Some(&mut driver))?;
+                            committed.store(driver.telemetry().swaps_committed, Ordering::Release);
+                            Ok(next)
+                        };
+                        let served = serve_fixture(library, &mut rx, &events, None, None, turn, Some(Box::new(map)));
+                        TEST_STOP_WAIT_HOOKS.with(|cell| *cell.borrow_mut() = None);
+                        served
+                    }
+                });
+                assert_eq!([next_event(&happened), next_event(&happened)], ["poll_idle", "idle"]);
+                sleeps.recv_timeout(Duration::from_secs(5)).expect("the server does not sleep");
+                assert_eq!(committed.load(Ordering::Acquire), 0, "the transfer is held");
+                held.store(false, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while committed.load(Ordering::Acquire) == 0 {
+                    assert!(Instant::now() < deadline, "the swap is never committed");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let boundaries = std::iter::from_fn(|| happened.recv_timeout(Duration::from_millis(50)).ok()).take(100).count();
+                // One for the transfer and one for the repack; a slow fixture may find the repack running once more.
+                assert!((2..=20).contains(&boundaries), "{boundaries} boundaries for one swap");
+                assert_silent(&happened, "everything is committed");
+
+                let (request, mut reply) = make_native_request("a", 1);
+                tx.blocking_send(request).unwrap();
+                assert_eq!([next_event(&happened), next_event(&happened), next_event(&happened)], ["prefill", "poll_idle", "idle"]);
+                assert_silent(&happened, "after the request");
+                assert!(std::iter::from_fn(|| reply.try_recv().ok()).any(|event| matches!(event, Ok(InferenceChunk::Finish { .. }))));
+                drop(tx);
+                server.join().unwrap().unwrap();
+                assert_eq!(committed.load(Ordering::Acquire), 1);
+            });
+        }
+        Ok(())
+    }
+
+    /// Requests first: no idle boundary before one that is here already, and none after one that came during a boundary, whatever
+    /// rings. An error at an idle boundary ends the server as at any other, and a server that is closed does not wait for a transfer.
+    #[test]
+    fn a_request_goes_before_an_idle_boundary_and_an_error_at_one_ends_the_server() -> Result<()> {
+        for fails in [false, true] {
+            let (_turns, _fixture, library) = idle_fixture()?;
+            let (events, happened) = std::sync::mpsc::channel();
+            let (tx, mut rx) = mpsc::channel(4);
+            let (first, _first_reply) = make_native_request("a", 1);
+            let (second, _second_reply) = make_native_request("b", 1);
+            tx.blocking_send(first)?;
+            let (during, idle) = (RefCell::new(vec![(Some(tx.clone()), None), (Some(tx), Some(second))]), events.clone());
+            let ring = Arc::new(tokio::sync::Notify::new());
+            let looks = Cell::new(0);
+            let map = move |at: Boundary| {
+                if at != Boundary::Idle { return Ok(Next::default()); }
+                let _ = idle.send("idle");
+                looks.set(looks.get() + 1);
+                anyhow::ensure!(looks.get() < 50, "the rings keep the request waiting");
+                anyhow::ensure!(!fails, "injected failure at an idle boundary");
+                // The second request during the first boundary, the end of all senders during the second.
+                if let Some((tx, request)) = during.borrow_mut().pop() {
+                    if let (Some(tx), Some(request)) = (tx, request) { tx.try_send(request).unwrap(); }
+                }
+                ring.notify_one();
+                Ok(Next { wake: Some(Arc::clone(&ring)), again: Some(Duration::ZERO) })
+            };
+            let served = serve_fixture(&library, &mut rx, &events, None, None, None, Some(Box::new(map)));
+            drop(events);
+            let happened: Vec<_> = happened.iter().collect();
+            if fails {
+                assert!(format!("{:#}", served.unwrap_err()).contains("injected failure at an idle boundary"));
+                assert_eq!(happened, ["poll_idle", "prefill", "poll_idle", "idle"]);
+            } else {
+                served?;
+                assert_eq!(happened, ["poll_idle", "prefill", "poll_idle", "idle", "prefill", "poll_idle", "idle"]);
+            }
+        }
+        Ok(())
+    }
+
+    /// A server whose senders are gone, or whose stop flag was set since the last look at it, ends without an idle boundary: one
+    /// that fails would turn the shutdown into an engine failure.
+    #[test]
+    fn a_server_that_ends_meets_no_idle_boundary() -> Result<()> {
+        for closed in [true, false] {
+            let (_turns, _fixture, library) = idle_fixture()?;
+            let (events, happened) = std::sync::mpsc::channel();
+            let (tx, mut rx) = mpsc::channel(4);
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = Some((Arc::clone(&flag), Arc::new(tokio::sync::Notify::new())));
+            let tx = RefCell::new(Some(tx));
+            let map = |at: Boundary| { anyhow::ensure!(at != Boundary::Idle, "an idle boundary of a server that ends"); Ok(Next::default()) };
+            // `poll_idle` is the last thing before the boundary.
+            serve_fixture_ending(&library, &mut rx, &events, stop, None, None, Some(Box::new(map)), Box::new(|| match closed {
+                true => drop(tx.borrow_mut().take()),
+                false => flag.store(true, std::sync::atomic::Ordering::Release),
+            }))?;
+            drop(events);
+            assert_eq!(happened.iter().collect::<Vec<_>>(), ["poll_idle"], "closed: {closed}");
+        }
+        Ok(())
+    }
+
+    /// Which arm ends an idle wait when several could, and that a ring that loses is kept.
+    #[test]
+    fn an_idle_wait_ends_with_the_request_first_and_only_by_arms_it_has() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let soon = Duration::from_millis(1);
+        let wait = |arms: &IdleArms<'_>, rx: &mut mpsc::Receiver<u32>| runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), arms.wait(rx)).await.ok()
+        });
+        let (tx, mut rx) = mpsc::channel::<u32>(4);
+
+        let none = IdleArms::default();
+        assert!(none.only_a_request());
+        assert_eq!(wait(&none, &mut rx), None, "sleeps on");
+
+        let (elastic, experts) = (Notify::new(), Arc::new(Notify::new()));
+        let arms = IdleArms { elastic: Some((&elastic, Duration::from_secs(60))), stop: None, experts: Next { wake: Some(Arc::clone(&experts)), again: None } };
+        assert!(!arms.only_a_request());
+        elastic.notify_one();
+        experts.notify_one();
+        tx.blocking_send(7)?;
+        assert_eq!([wait(&arms, &mut rx), wait(&arms, &mut rx), wait(&arms, &mut rx), wait(&arms, &mut rx)],
+            [Some(IdleEvent::Job(Some(7))), Some(IdleEvent::Elastic), Some(IdleEvent::Experts), None]);
+
+        // The timers.
+        let arms = IdleArms { experts: Next { wake: Some(Arc::clone(&experts)), again: Some(soon) }, ..Default::default() };
+        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Experts));
+        let arms = IdleArms { elastic: Some((&elastic, soon)), ..Default::default() };
+        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Elastic));
+
+        // A stop before the wait goes even before a request, which stays in the queue; one during it ends it.
+        let (flag, stop) = (AtomicBool::new(true), Notify::new());
+        let arms = IdleArms { stop: Some((&flag, &stop)), experts: Next { wake: Some(Arc::clone(&experts)), again: None }, ..Default::default() };
+        experts.notify_one();
+        tx.blocking_send(8)?;
+        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Stopped));
+        flag.store(false, Ordering::Release);
+        assert_eq!([wait(&arms, &mut rx), wait(&arms, &mut rx)], [Some(IdleEvent::Job(Some(8))), Some(IdleEvent::Experts)]);
+        let (event, ()) = runtime.block_on(async { tokio::join!(arms.wait(&mut rx), async { stop.notify_waiters() }) });
+        assert_eq!(event, IdleEvent::Stopped);
+
+        // Closed: at once, although a transfer could still ring.
+        drop(tx);
+        assert_eq!(wait(&arms, &mut rx), Some(IdleEvent::Job(None)));
+        Ok(())
+    }
+
     /// Review #4813 Important 1: while primary decode requests are active, the
     /// scheduler loop must offer the paired `GpuTurn` ONCE per decode step (not
     /// twice via both an unconditional top-of-loop offer and the pre-decode offer).
@@ -10156,6 +10497,8 @@ mod probed_decode_tests {
             }),
             on_poll_idle: None,
             stop_signal: None,
+            elastic: None,
+            expert_map: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let mut media = MediaAdmission::new(
@@ -10320,6 +10663,8 @@ mod probed_decode_tests {
             }),
             on_poll_idle: None,
             stop_signal: None,
+            elastic: None,
+            expert_map: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let mut media = MediaAdmission::new(
@@ -11127,6 +11472,8 @@ mod probed_decode_tests {
                 on_decode: Box::new(|| Ok(())),
                 on_poll_idle: None,
                 stop_signal: None,
+                elastic: None,
+                expert_map: None,
             },
             timing_calls: Arc::clone(&timing_calls),
             idle_stats_seen: Arc::clone(&idle_stats_seen),
@@ -11459,6 +11806,8 @@ mod probed_decode_tests {
                 on_decode: Box::new(|| Ok(())),
                 on_poll_idle: None,
                 stop_signal: None,
+                elastic: None,
+                expert_map: None,
             },
             packed_passes: RefCell::new(Vec::new()),
             singleton_passes: RefCell::new(Vec::new()),
@@ -12356,13 +12705,16 @@ mod probed_decode_tests {
                 }
                 Ok(())
             }
-            fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+            fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
                 self.note(match at {
+                    // Before the first request and after the last; `an_idle_server_*` are about it.
+                    Boundary::Idle => return Ok(Next::default()),
                     Boundary::Hold => "hold",
                     Boundary::Pump => "pump",
                     Boundary::Land => "land",
                     Boundary::Tick => "tick",
-                })
+                })?;
+                Ok(Next::default())
             }
             fn release_expert_map(&self) {
                 self.events.borrow_mut().push("release");

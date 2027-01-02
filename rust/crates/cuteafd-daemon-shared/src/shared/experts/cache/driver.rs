@@ -7,7 +7,7 @@
 
 use super::{
     decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
-    MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
+    MasterLayerInit, MasterResidentTable, Next, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
 };
@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
@@ -301,6 +302,8 @@ pub struct OnlineStepDriver<'a> {
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
     /// Saves the decode use for the next start, with a folder for it.
     save: Option<super::save_use::UseWriter>,
+    /// See [`Self::wake`].
+    wake: Arc<Notify>,
     /// The next boundary fails with this message, like one whose card reports an error.
     #[cfg(any(test, feature = "test-support"))]
     pub fail_next: Option<String>,
@@ -680,6 +683,7 @@ impl<'a> OnlineStepDriver<'a> {
             WaveRouteObserver::new(swappable_layer_ids, num_experts)?.with_cards(card_count)?,
         );
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
+        let wake = coordinator.pull_client().map_or_else(Default::default, |pull| pull.transport().wake());
         let mut cards = Vec::with_capacity(card_count);
         for ((&device_id, stage_alias), layer_maps) in devices
             .iter()
@@ -717,6 +721,7 @@ impl<'a> OnlineStepDriver<'a> {
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
             share: None,
+            wake,
             #[cfg(any(test, feature = "test-support"))]
             fail_next: None,
             last_log_ns: start_ns,
@@ -1064,6 +1069,18 @@ impl<'a> OnlineStepDriver<'a> {
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
         let summary = self.coordinator.land_transfers(now, fences)?;
         Ok(self.record(now, summary, true, [0, 0], 0))
+    }
+
+    /// Wakes a scheduler that serves no request for [`Boundary::Idle`](super::Boundary::Idle). It rings when a transfer has ended;
+    /// whoever else wants an idle server to look at its map rings it too.
+    pub fn wake(&self) -> Arc<Notify> { Arc::clone(&self.wake) }
+
+    /// For [`Boundary::Idle`](super::Boundary::Idle): lands, as [`Self::land_transfers`], and says when to come back.
+    pub fn idle(&mut self) -> Result<Next> { self.idle_at(now_ns()) }
+
+    pub(crate) fn idle_at(&mut self, now: u64) -> Result<Next> {
+        self.land_transfers_at(now)?;
+        Ok(Next { wake: Some(self.wake()), again: self.coordinator.land_again(now) })
     }
 
     /// For [`Boundary::Tick`](super::Boundary::Tick), behind a decode step: counts the use, lets the decode share decide, commits

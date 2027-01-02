@@ -37,7 +37,7 @@ const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 const MESSAGE_STARTS: [&str; 1] = crate::shared::prefix::MISTRAL_MESSAGE_STARTS;
 
 pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
-use crate::shared::experts::cache::{boundary, Boundary, OnlineCacheTelemetry, OnlineStepDriver};
+use crate::shared::experts::cache::{boundary, Boundary, Next, OnlineCacheTelemetry, OnlineStepDriver};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 
 /// One sequence segment inside a packed prefill unit, referencing its page table slice
@@ -1470,7 +1470,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         Ok(())
     }
 
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         self.submit(|e| at.run(e.expert_map()))
     }
 
