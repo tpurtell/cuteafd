@@ -1,5 +1,6 @@
 //! Validate physical rows, then group each sequence for the native GDN ABI.
-use crate::shared::{qwen::REPLAY_ROWS, speculation::target::{AcceptedPrefix, VerifyRequest}};
+use super::DecodeCapacity;
+use crate::shared::speculation::target::{AcceptedPrefix, VerifyRequest};
 use anyhow::{ensure, Context, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,9 +30,9 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub fn new(request: &VerifyRequest<'_>, layers: usize, vocab: usize,
+    pub fn new(capacity: DecodeCapacity, request: &VerifyRequest<'_>, layers: usize, vocab: usize,
         marked: &[(usize, Slot)], context: usize, pool: usize) -> Result<Self> {
-        ensure!((1..=REPLAY_ROWS).contains(&request.rows.len()), "dense verify needs 1..64 physical rows");
+        ensure!((1..=capacity.rows()).contains(&request.rows.len()), "dense verify exceeds native row domain");
         request.validate(layers, vocab, &marked.iter().map(|(slot, state)| (*slot, state.position)).collect::<Vec<_>>())?;
         let mut result = Self { tokens: Vec::new(), physical: Vec::new(), groups: Vec::new(),
             slots: Vec::new(), first: Vec::new(), positions: Vec::new(), kv: Vec::new(), pages: Vec::new(), stride: 0 };
@@ -104,7 +105,7 @@ mod tests {
             VerifyRow { slot: 2, position: 9, token: Some(3) }, pad,
             VerifyRow { slot: 7, position: 64, token: Some(9) }, VerifyRow { slot: 2, position: 10, token: Some(4) }];
         let marked = [(2, Slot { position: 9, pages: vec![5] }), (7, Slot { position: 63, pages: vec![9, 3] })];
-        let plan = Rows::new(&VerifyRequest { rows: &rows, tap_sites: &[cuteafd_core::TapSite::LayerExit(3), cuteafd_core::TapSite::LayerExit(0)] }, 4, 10, &marked, 256, 1024)?;
+        let plan = Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &rows, tap_sites: &[cuteafd_core::TapSite::LayerExit(3), cuteafd_core::TapSite::LayerExit(0)] }, 4, 10, &marked, 256, 1024)?;
         assert_eq!(plan.tokens, [3, 4, 8, 9]);
         assert_eq!(plan.physical, [2, 5, 1, 4]);
         assert_eq!(plan.slots, [2, 2, 7, 7]);
@@ -125,7 +126,14 @@ mod tests {
         let pad = VerifyRow { slot: usize::MAX, position: usize::MAX, token: None };
         let marked = [(3, Slot { position: usize::MAX, pages: vec![u32::MAX] }),
             (9, Slot { position: usize::MAX, pages: vec![] })];
-        let plan = Rows::new(&VerifyRequest { rows: &[pad; 64], tap_sites: &[] }, 4, 10, &marked, 256, 256)?;
+        for capacity in [DecodeCapacity::M64, DecodeCapacity::M128] {
+            for count in [64, 65, 128, 129] {
+                let pads = [pad; 129];
+                let request = VerifyRequest { rows: &pads[..count], tap_sites: &[] };
+                assert_eq!(Rows::new(capacity, &request, 4, 10, &marked, 256, 256).is_ok(), count <= capacity.rows());
+            }
+        }
+        let plan = Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &[pad; 64], tap_sites: &[] }, 4, 10, &marked, 256, 256)?;
         assert!(plan.tokens.is_empty() && plan.pages.is_empty());
         assert_eq!(plan.accepted(&[AcceptedPrefix { slot: 9, rows: 0 }, AcceptedPrefix { slot: 3, rows: 0 }])?,
             [3, 9, 0, 0, 0, 0]);
@@ -137,10 +145,10 @@ mod tests {
         let row = VerifyRow { slot: 3, position: 64, token: Some(2) };
         for state in [Slot { position: 63, pages: vec![0, 1] }, Slot { position: 64, pages: vec![0] },
             Slot { position: 64, pages: vec![0, 4] }] {
-            assert!(Rows::new(&VerifyRequest { rows: &[row], tap_sites: &[] }, 4, 10, &[(3, state)], 256, 256).is_err());
+            assert!(Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &[row], tap_sites: &[] }, 4, 10, &[(3, state)], 256, 256).is_err());
         }
         let state = Slot { position: 64, pages: vec![0, 1] };
-        assert!(Rows::new(&VerifyRequest { rows: &[row], tap_sites: &[] }, 4, 10,
+        assert!(Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &[row], tap_sites: &[] }, 4, 10,
             &[(3, state.clone()), (3, state)], 256, 256).is_err());
     }
 }

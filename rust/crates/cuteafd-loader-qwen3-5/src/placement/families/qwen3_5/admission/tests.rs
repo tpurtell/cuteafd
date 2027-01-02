@@ -970,3 +970,28 @@ fn wave1_public_dense_qwen_i4mr_rejects_multirank_and_invalid_coordinator_budget
         assert!(spark_err.to_string().contains("BMS page format"), "{label} spark mixed budget: {spark_err}");
     }
 }
+
+#[test]
+fn wide_graph_golden_charges_target_owners_and_stays_out_of_public_admission() {
+    use super::super::decode::DecodeCapacity;
+    let (cfg, weights, _, arena) = fixture();
+    let buffers = NativeBuffers::for_decode_candidate(&cfg, None, 1 << 20, 1, 0,
+        cuteafd_core::GqaRowServingLayout::Bf16, DecodeCapacity::M128).unwrap();
+    let mut input = facts(&cfg, &weights, &buffers, &arena);
+    input.slots = 1;
+    assert!(admit_wide_golden(request(), budgets(), input.clone()).is_err());
+    input.graph_variant.push_str("-m128-golden");
+    assert!(admit(request(), budgets(), input.clone()).is_err());
+    let plan = admit_wide_golden(request(), budgets(), input.clone()).unwrap();
+    let bytes = |id: &str| plan.facts.allocations.iter().find(|a| a.id == id).unwrap().bytes as usize;
+    assert_eq!(bytes("verify.1"), 128 * cfg.vocab * 4);
+    assert_eq!(bytes("verify.2"), 128 * cfg.hidden * cfg.attention.len() * 2);
+    assert_eq!(bytes("gdn.replay"), buffers.replay_per_layer * (cfg.attention.len() - cfg.full_layer_count()));
+    let ready = plan.items(Location::coordinator(0)).unwrap();
+    assert_eq!(cuteafd_loader_placement::placement::reserve::breakdown(
+        "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready).other_bytes, 0);
+    input.serving = Some(ServingFacts {
+        decode: super::super::decode::DecodeShape::for_rows(128).unwrap(), device_sampling: true,
+    });
+    assert!(admit_wide_golden(request(), budgets(), input).is_err());
+}

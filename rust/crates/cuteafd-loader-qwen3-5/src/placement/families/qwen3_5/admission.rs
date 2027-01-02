@@ -112,6 +112,12 @@ impl DenseFacts<'_> {
 
 pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
+    let allow_rotated_i4mr = single_rank_zero(&budgets)
+        && facts.buffers.bms.is_some_and(|bms| super::is_public_rht128_i4mr(facts.cfg, bms.layout, 1));
+    admit_inner(request, budgets, facts, allow_rotated_i4mr, super::VERIFY_ROWS)
+}
+
+fn single_rank_zero(budgets: &[Budget]) -> bool {
     let coordinator_ranks: std::collections::BTreeSet<u8> = budgets
         .iter()
         .flat_map(|budget| budget.locations.iter())
@@ -135,18 +141,13 @@ pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
             .iter()
             .any(|location| matches!(location.device, Device::Spark(_)))
     });
-    let valid_single_rank0 = !has_spark_budget
+    !has_spark_budget
         && coordinator_ranks.len() == 1
         && coordinator_ranks.contains(&0)
         && coordinator_budgets == 1
         && budgets
             .iter()
-            .any(|budget| budget.locations.contains(&Location::coordinator(0)));
-    let allow_rotated_i4mr = valid_single_rank0
-        && facts.buffers.bms.is_some_and(|bms| {
-            super::is_public_rht128_i4mr(facts.cfg, bms.layout, coordinator_ranks.len())
-        });
-    admit_inner(request, budgets, facts, allow_rotated_i4mr)
+            .any(|budget| budget.locations.contains(&Location::coordinator(0)))
 }
 
 /// Private BMS candidate single-GPU admission admitting rotated `i4mr` while keeping public
@@ -155,10 +156,23 @@ pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
 #[doc(hidden)]
 pub fn admit_bms_candidate(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
-    admit_inner(request, budgets, facts, true)
+    admit_inner(request, budgets, facts, true, super::VERIFY_ROWS)
 }
 
-fn admit_inner(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>, allow_rotated_i4mr: bool)
+/// Private M128 graph qualification only. Public serving uses [`admit`] with 64 rows.
+#[cfg(any(test, feature = "dev-qwen-wide-golden"))]
+#[doc(hidden)]
+pub fn admit_wide_golden(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
+    -> Result<ResolvedPlan, Refusal> {
+    if !single_rank_zero(&budgets) || facts.serving.is_some() || facts.drafter.is_some()
+        || facts.buffers.bms.is_some() || facts.buffers.prefix != 0
+        || facts.slots != 1 || facts.verify_check || !facts.graphs_enabled || !facts.graph_variant.ends_with("-m128-golden") {
+        return Err(Refusal::InvalidFact("expected private M128 graph golden".into()));
+    }
+    admit_inner(request, budgets, facts, false, super::DecodeCapacity::M128.rows())
+}
+
+fn admit_inner(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>, allow_rotated_i4mr: bool, head_rows: usize)
     -> Result<ResolvedPlan, Refusal> {
     if matches!(request.onboard, Pin::Exact(layers) if layers > 0) {
         return Err(Refusal::InvalidPin("model has 0 routed-expert layers"));
@@ -182,7 +196,7 @@ fn admit_inner(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>
         || facts.target_arena.payload_bytes() as u64 != facts.weights.layers.iter().sum::<u64>()
             + facts.weights.norm + facts.weights.head + facts.weights.embedding
         || facts.drafter.as_ref().is_some_and(|draft| draft.weights.0 > 0 && draft.weight_arena.is_none())
-        || facts.buffers.head_rows != super::VERIFY_ROWS
+        || facts.buffers.head_rows != head_rows
     {
         return Err(Refusal::InvalidFact(
             "dense geometry or operation differs from allocation recipe".into()));

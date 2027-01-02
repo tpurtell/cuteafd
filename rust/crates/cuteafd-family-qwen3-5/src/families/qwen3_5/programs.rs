@@ -1,4 +1,5 @@
 //! Fail-closed checkpoint/AOT agreement, before weight or workspace admission.
+use cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeCapacity;
 use super::weights::DenseFormat;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
@@ -12,6 +13,7 @@ pub struct DensePrograms {
     pub norm_dtype: DType,
     pub scratch_bytes: usize,
     pub decode_splits: cuteafd_loader_qwen3_5::placement::families::qwen3_5::FullGqaSplits,
+    pub capacity: DecodeCapacity,
     pub required_names: Vec<String>,
 }
 
@@ -84,7 +86,7 @@ impl DensePrograms {
             if op == "full_gqa" {
                 let splits = cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_full_gqa_splits_and_scratch(
                     cfg, rows, &native_spec)?;
-                if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(rows) {
+                if rows == DecodeCapacity::M64.rows() {
                     decode_splits = Some(splits);
                 }
             }
@@ -94,11 +96,27 @@ impl DensePrograms {
         }
         Ok(Self { prefix, kv_format, format, norm_dtype: norm.context("dense Qwen GDN norm ABI missing")?,
             scratch_bytes, decode_splits: decode_splits.context("dense Qwen decode full_gqa split ABI missing")?,
-            required_names })
+            capacity: DecodeCapacity::M64, required_names })
+    }
+
+    // Select the target bank once. Narrow prefill keeps its existing programs.
+    pub fn for_target(mut self, cfg: &Qwen35Config, programs: &Programs<'_>, capacity: DecodeCapacity) -> Result<Self> {
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5 as placement;
+        if capacity == DecodeCapacity::M128 {
+            let (bytes, norm) = placement::validate_wide_decode_specs(cfg, self.prefix, self.kv_format, self.format.fp8(),
+                self.decode_splits, |op| {
+                    self.required_names.push(op.to_owned());
+                    Ok(native(programs.spec(op)?))
+                })?;
+            ensure!(norm == self.norm_dtype, "M128 GDN norm differs from narrow checkpoint programs");
+            self.scratch_bytes = self.scratch_bytes.max(usize::try_from(bytes)?);
+            self.capacity = capacity;
+        }
+        Ok(self)
     }
 
     pub fn splits_for_capacity(&self, capacity: usize) -> usize {
-        if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(capacity) {
+        if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(capacity, self.capacity) {
             self.decode_splits.max_splits
         } else {
             1
