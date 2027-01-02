@@ -1475,6 +1475,44 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
 }
 
 #[test]
+#[ignore = "reads the installed ERNIE MC headers and SM120 program manifest"]
+fn installed_ernie55_local_shared_request_pool() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use cuteafd_loader_placement::{placement::planner::{SM120_SHARED_REQUEST_BYTES, SUB_MIB_POOL_GROUP},
+        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    // K8 TP2 Ready ledger, two state marks and both dSpark ranks resident (#794).
+    let view = CoreView::K8Compact;
+    let input = PlanInput::open_view_with_families(&CheckpointView::select(&snapshot(), view)?, crate::FAMILIES)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let mut options = testing::SimCluster::rtx_pro(2, 0).host_gib(256, 256).plan_options();
+    let layout = options.layout.as_mut().unwrap();
+    layout.workspace_manifest = Some(manifest.clone());
+    layout.native_mtp_layers = 3;
+    layout.tp2_dflash = true;
+    layout.pool_tokens = Some(2 << 20);
+    layout.host_cache_bytes = Some(32 << 30);
+    layout.concurrency = 16;
+    layout.prefix_slots = Some(2);
+    let prefill = prefill_shape(0, fit::serving_prefill_limits(true, 0),
+        PrefillOverrides { unit_rows: Some(2048), ..Default::default() })?;
+    let request = fit::eager_request_from_layout(&cfg, view, layout, 0, 64, prefill, KvFormats::DEFAULT,
+        cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
+    let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    for (gpu, (requested, tail)) in [(3_426_624, 767_680), (2_694_720, 1_499_584)].into_iter().enumerate() {
+        let small: u64 = solved.physical_backings[gpu].iter().flat_map(|owner| &owner.requests)
+            .filter(|&&bytes| bytes <= SM120_SHARED_REQUEST_BYTES).sum();
+        assert_eq!(small, requested, "GPU {gpu}");
+        let name = format!("{SUB_MIB_POOL_GROUP}/gpu{gpu}");
+        let charges: Vec<_> = solved.devices[gpu].items.iter().filter(|item| item.group == name)
+            .map(|item| item.bytes).collect();
+        assert_eq!(charges, [tail], "GPU {gpu}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "reads the installed ERNIE MC headers; replays the header context and module forecast as a pre-weight sample"]
 fn installed_ernie55_pre_weight_sample_is_one_owner_per_rank() -> Result<()> {
     use crate::{families::ernie55_flash::fit, families::ernie55_flash::KvFormats};
