@@ -278,3 +278,18 @@ impl SourceHashes {
         }
     }
 }
+
+// Unit tests of receipt consumers need only the observed file and definition.
+// tests/all/aot_sources.rs exercises full image index generation and parsing.
+#[cfg(test)]
+impl SourceHashes {
+    pub(crate) fn for_test(file: (&str, &str), definition: (&str, &str)) -> Self {
+        Self(Index {
+            files: HashMap::from([(file.0.into(), file.1.into())]),
+            pydefs: HashMap::from([(definition.0.into(), definition.1.into())]),
+            dirs: HashMap::new(),
+            stat_only: HashMap::new(),
+            user_magic: false,
+        })
+    }
+}

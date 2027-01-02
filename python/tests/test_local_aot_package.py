@@ -477,6 +477,62 @@ def check_dense_gc(gc, l1, tree, artifact):
     backup.rename(tree)
 
 
+def check_expert_source_replay(l1, image, launch, offline, result, family, symbol):
+    # Mutate only a private index to prove the installed source checks
+    # participate in warm replay, independently of DSO/entry integrity.
+    staged = l1 / "image"
+    (staged / "share").mkdir(parents=True)
+    (staged / "python").symlink_to(image / "python")
+    (staged / "share/aot-link-kit").symlink_to(image / "share/aot-link-kit")
+    (staged / "share/AOT_TOOLCHAIN_IDENTITY.json").symlink_to(image / "share/AOT_TOOLCHAIN_IDENTITY.json")
+    index = staged / "share/SOURCE_HASHES.json"
+    source = json.loads((image / "share" / index.name).read_bytes())
+    probe = [*launch[:3], staged, *launch[4:]]
+    index.write_text(json.dumps(source))
+    assert subprocess.check_output(probe, env=offline, text=True) == result.stdout
+    source["pydefs"][symbol] = hashlib.sha256(b"changed definition").hexdigest()
+    index.write_text(json.dumps(source))
+    stale = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert stale.returncode and f"offline {family} package miss" in stale.stderr and symbol in stale.stderr
+
+
+@pytest.mark.dev
+@pytest.mark.skipif(not (os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") and os.getenv("CUTEAFD_TEST_AOT_RESOLVER")),
+                    reason="requires installed EXL3 image and Rust resolver")
+def test_installed_exl3():
+    image = Path(os.environ["CUTEAFD_TEST_AOT_LINK_IMAGE"])
+    resolver = os.environ["CUTEAFD_TEST_AOT_RESOLVER"]
+    role = "spark" if os.environ["CUTEAFD_ROLE"] == "expert" else "coordinator"
+    profile = "rtx-tp1" if role == "coordinator" else "tp2-width1152"
+    options = ["--geometry", "v41", "--profile", profile, "--capacities", "1,16",
+               "--codebook", "mul1", "--bits", "25", "3"]
+    with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
+        l1 = Path(tmp)
+        slots = l1 / "slots"
+        slots.mkdir()
+        env = dict(os.environ, PYTHON=sys.executable, CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
+                   CUTEAFD_AOT_OFFLINE="0", CUTEAFD_EXPORT_JOBS="1")
+        offline = dict(env, CUTEAFD_AOT_OFFLINE="1", PYTHON="/nonexistent-interpreter")
+        plan = l1 / "plan"
+        subprocess.run([sys.executable, image / "python/tools/aot/package_exl3_aot.py",
+                        "build", "--role", role, "--metadata-only", "--output", plan, *options],
+                       env=env, check=True)
+        launch = [resolver, l1, "installed", image, "exl3", role, plan / "exl3.metadata.json",
+                  "installed", *options]
+        result = subprocess.run(launch, env=env, text=True, capture_output=True)
+        print(result.stderr)
+        assert result.returncode == 0, result.stderr
+        assert subprocess.check_output(launch, env=offline, text=True) == result.stdout
+        check_expert_source_replay(l1, image, launch, offline, result, "EXL3",
+                                   "src:python/tools/aot/package_exl3_aot.py|_compile_exl3_variant")
+        receipt, = (l1 / "identities").rglob("*.link")
+        records = json.loads(receipt.read_bytes())
+        assert len(records) == 2  # Two compilations in one long-lived worker.
+        receipt.write_text(json.dumps(records[:-1]))
+        failed = subprocess.run(launch, env=offline, text=True, capture_output=True)
+        assert failed.returncode and "offline EXL3 package miss" in failed.stderr
+
+
 @pytest.mark.dev
 @pytest.mark.skipif(not (os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") and os.getenv("CUTEAFD_TEST_AOT_RESOLVER")),
                     reason="requires installed FP8 image and Rust resolver")
@@ -508,23 +564,8 @@ def test_installed_fp8():
         assert group.is_relative_to(l1 / "groups")
         assert subprocess.check_output(launch, env=dict(offline, CUTEAFD_ENGINE_COMMIT="next"),
                                        text=True) == result.stdout
-        # Mutate only a private index to prove the installed source checks
-        # participate in warm replay, independently of DSO/entry integrity.
-        staged = l1 / "image"
-        (staged / "share").mkdir(parents=True)
-        (staged / "python").symlink_to(image / "python")
-        (staged / "share/aot-link-kit").symlink_to(image / "share/aot-link-kit")
-        (staged / "share/AOT_TOOLCHAIN_IDENTITY.json").symlink_to(image / "share/AOT_TOOLCHAIN_IDENTITY.json")
-        index = staged / "share/SOURCE_HASHES.json"
-        source = json.loads((image / "share" / index.name).read_bytes())
-        probe = [*launch[:3], staged, *launch[4:]]
-        index.write_text(json.dumps(source))
-        assert subprocess.check_output(probe, env=offline, text=True) == result.stdout
-        symbol = "src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program"
-        source["pydefs"][symbol] = hashlib.sha256(b"changed definition").hexdigest()
-        index.write_text(json.dumps(source))
-        stale = subprocess.run(probe, env=offline, text=True, capture_output=True)
-        assert stale.returncode and "offline FP8 package miss" in stale.stderr and symbol in stale.stderr
+        check_expert_source_replay(l1, image, launch, offline, result, "FP8",
+                                   "src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program")
         objects = sorted((l1 / "entries").rglob("*.o"))
         assert len(objects) >= 2
         victim = next(p for p in objects if p.stem.endswith("_m128"))

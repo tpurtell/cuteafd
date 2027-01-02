@@ -75,6 +75,8 @@ def terminate(signum, frame):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('family', choices=('exl3', 'fp8', 'dense'))
+    parser.add_argument('--record-exl3-inputs', action='store_true',
+                        help='record dependency receipts in each EXL3 worker')
     parser.add_argument('--record-fp8-inputs', action='store_true',
                         help='consume verified sibling reuse/ and record each new FP8 object in objects/')
     parser.add_argument('--record-dense-inputs', action='store_true',
@@ -90,7 +92,9 @@ def main() -> None:
     reserved = ('--output', '--build-dir', '--metadata-only', '--compare-package')
     if args.record_fp8_inputs and args.family != 'fp8':
         parser.error('--record-fp8-inputs requires fp8')
-    owned += ('--record-fp8-inputs',)
+    if args.record_exl3_inputs and args.family != 'exl3':
+        parser.error('--record-exl3-inputs requires exl3')
+    owned += ('--record-fp8-inputs', '--record-exl3-inputs')
     if args.family == 'dense':
         if args.role != 'coordinator' or not args.program:
             parser.error('dense requires --role coordinator and --program NAME')
@@ -142,6 +146,19 @@ def main() -> None:
         signal.signal(signal.SIGTERM, previous)
 
 
+def start_recording(stage, *, fp8=False):
+    import _export_cache as cache
+    roots = cache.Roots(HERE.parents[2])
+    # Native writes to generated headers are invisible to Python audit hooks.
+    roots.scratch += (str(stage.resolve()),)
+    if fp8:
+        roots.scratch += (str((stage.parent / 'reuse').resolve()),)
+    cache.SingleProcessRecorder(roots).install()
+    cache.install_dynamic_import_record()
+    cache.install_bookkeeping_pauses()
+    return cache.ProgramCache(stage / 'package', record_only=True)
+
+
 def dispatch(args, build_args, cap, predicted):
     print(f'[aot] compiling {args.family} for {args.role}, host limit {cap} workers',
           file=sys.stderr, flush=True)
@@ -150,34 +167,29 @@ def dispatch(args, build_args, cap, predicted):
     # object compile in this process, with the slot held through verification.
     with nullcontext() if args.family == 'exl3' else jobs.export_slot():
         recording = None
-        if args.record_dense_inputs or args.record_fp8_inputs:
+        if args.record_dense_inputs or args.record_fp8_inputs or args.record_exl3_inputs:
             import _export_cache as cache
-            exporter_name = 'export_b12x_dsv4_aot' if args.record_dense_inputs else 'package_fp8_moe_aot'
+            exporter_name = {'dense': 'export_b12x_dsv4_aot', 'fp8': 'package_fp8_moe_aot',
+                             'exl3': 'package_exl3_aot'}[args.family]
             if cache.ACTIVE is not None or 'b12x' in sys.modules or exporter_name in sys.modules:
                 raise RuntimeError('dependency recording requires a fresh worker')
             # _pinned_sparkinfer otherwise installs a separate backend
             # cache when the build environment leaks into the worker.
             for key in ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV):
                 os.environ.pop(key, None)
-            if args.record_fp8_inputs:
+            if args.record_fp8_inputs or args.record_exl3_inputs:
                 # Torch enumerates the environment during bootstrap. Only pass
-                # compiler controls to the installed FP8 recorder so serving
+                # compiler controls to the installed expert recorder so serving
                 # options, image labels and external source overrides stay out.
                 for key in tuple(os.environ):
                     if (key.startswith("CUTEAFD_") and not key.startswith("CUTEAFD_EXPORT_")
                             and key not in ("CUTEAFD_BUILD_KIND", "CUTEAFD_BUILD_ROOT",
                                             "CUTEAFD_ROLE", "CUTEAFD_CUDA_ARCH")):
                         del os.environ[key]
-            roots = cache.Roots(HERE.parents[2])
-            # The stage was created empty by this worker. Native writes to
-            # its generated headers are invisible to Python audit hooks.
-            roots.scratch += (str(args.stage_dir.resolve()),)
-            if args.record_fp8_inputs:
-                roots.scratch += (str((args.stage_dir.parent / 'reuse').resolve()),)
-            cache.SingleProcessRecorder(roots).install()
-            cache.install_dynamic_import_record()
-            cache.install_bookkeeping_pauses()
-            recording = cache.ProgramCache(args.stage_dir / 'package', record_only=True)
+            # EXL3 uses spawn. Its workers must install hooks themselves
+            # after reservation and before importing the compiler.
+            if not args.record_exl3_inputs:
+                recording = start_recording(args.stage_dir, fp8=args.record_fp8_inputs)
         if args.family == 'dense':
             import export_b12x_dsv4_aot as exporter
             print(f'[aot] compiling {args.program}', file=sys.stderr, flush=True)
@@ -205,6 +217,8 @@ def dispatch(args, build_args, cap, predicted):
                 package.main(predicted=predicted, recording=recording)
             finally:
                 recording.close()
+        elif args.record_exl3_inputs:
+            package.main(predicted=predicted, record_inputs=True)
         else:
             package.main(predicted=predicted)
 
